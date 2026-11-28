@@ -7,11 +7,21 @@ pulls every embeddable font program out of the PDF, stages it in a PyMuPDF
 
 Fonts that cannot be re-embedded (bitmap Type3, bare CFF, "n/a" subsets) fall
 back to a metric-compatible base-14 face chosen from the font name itself.
+
+A face is identified by its font *program*, never by its name alone: many
+producers give several faces one name (pypdf calls every face of Inter
+"Inter"), and MuPDF reports a rewritten face under a different name than the
+one it files it under ("Inter-Light" vs "Inter Light Regular"). Matching on
+names picked the wrong face of the family, so editing a regular line could
+redraw it in Inter Bold. ``char_faces`` maps every glyph on a page to the
+exact program that draws it, and every face gets a unique key.
 """
 from __future__ import annotations
 
+import hashlib
 import re
-from dataclasses import dataclass
+import struct
+from dataclasses import dataclass, replace
 
 import fitz
 import pymupdf.mupdf as mupdf
@@ -43,12 +53,28 @@ _SERIF_RE = re.compile(
 _MONO_RE = re.compile(r"mono|courier|consol", re.I)
 _BOLD_RE = re.compile(r"bold|black|heavy|semibold|demibold|[-_,]bd\b|900|800|700", re.I)
 _ITALIC_RE = re.compile(r"italic|oblique|[-_,]it\b", re.I)
-# Style words stripped from a family name to find its siblings (Inter-Bold -> inter).
+# Style words stripped from a family name to find its siblings (Inter-Bold -> inter,
+# Inter-ExtraBold -> inter).
 _STYLE_WORDS_RE = re.compile(
-    r"[-_, ]?(bold|black|heavy|semibold|demibold|medium|light|regular|book|roman|"
-    r"italic|oblique|mt|ps|bd|it)\b",
+    r"[-_, ]?((extra|ultra|semi|demi)?(bold|light)|black|heavy|medium|thin|hairline|"
+    r"regular|book|roman|italic|oblique|mt|ps|bd|it)\b",
     re.I,
 )
+# Weight words in a font name, most specific first (ExtraBold before Bold).
+_WEIGHT_WORDS = [
+    (re.compile(r"thin|hairline", re.I), 100),
+    (re.compile(r"(extra|ultra)[-_ ]?light", re.I), 200),
+    (re.compile(r"light", re.I), 300),
+    (re.compile(r"medium", re.I), 500),
+    (re.compile(r"(semi|demi)[-_ ]?bold", re.I), 600),
+    (re.compile(r"(extra|ultra)[-_ ]?bold", re.I), 800),
+    (re.compile(r"black|heavy", re.I), 900),
+    (re.compile(r"bold", re.I), 700),
+]
+_WEIGHT_NAMES = {
+    100: "Thin", 200: "ExtraLight", 300: "Light", 400: "Regular", 500: "Medium",
+    600: "SemiBold", 700: "Bold", 800: "ExtraBold", 900: "Black",
+}
 # Marks a face renamed because another font already had its name (see ``add``).
 _DUPLICATE_RE = re.compile(r"#\d+$")
 _FONT_MEDIA = {"ttf": "font/ttf", "otf": "font/otf", "woff": "font/woff", "woff2": "font/woff2"}
@@ -66,6 +92,47 @@ class FontRecord:
     italic: bool
     serif: bool
     mono: bool
+    weight: int = 400            # CSS weight, from the program's OS/2 table when it has one
+    digest: bytes | None = None  # md5 of the font program, to recognise it on the page
+    raw: str = ""                # the name as the PDF gives it, before any renaming
+    program: str = ""            # the program's own name ("Inter SemiBold Regular"), if readable
+
+
+def sfnt_weight(buffer: bytes) -> int | None:
+    """``usWeightClass`` from a TrueType/OpenType program's OS/2 table."""
+    try:
+        if buffer[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+            return None
+        (count,) = struct.unpack_from(">H", buffer, 4)
+        for no in range(count):
+            tag, _checksum, offset, _length = struct.unpack_from(">4sIII", buffer, 12 + 16 * no)
+            if tag == b"OS/2":
+                (weight,) = struct.unpack_from(">H", buffer, offset + 4)
+                return weight if 1 <= weight <= 1000 else None
+    except struct.error:
+        return None
+    return None
+
+
+def guess_weight(basefont: str, bold: bool) -> int:
+    """A CSS weight from the font name, for programs without an OS/2 table."""
+    name = strip_subset_tag(basefont)
+    for pattern, weight in _WEIGHT_WORDS:
+        if pattern.search(name):
+            return weight
+    return 700 if bold else 400
+
+
+def weight_name(weight: int) -> str:
+    return _WEIGHT_NAMES[min(_WEIGHT_NAMES, key=lambda w: abs(w - weight))]
+
+
+# Style words dropped from a name for display ("Roman"/"Book" stay: Times New Roman).
+_DISPLAY_STYLE_RE = re.compile(
+    r"[-_, ]?((extra|ultra|semi|demi)?(bold|light)|black|heavy|medium|thin|hairline|"
+    r"regular|italic|oblique|mt|ps)\b",
+    re.I,
+)
 
 
 def strip_subset_tag(basefont: str) -> str:
@@ -124,6 +191,7 @@ class FontLibrary:
         self.archive = fitz.Archive()
         self.records: dict[int, FontRecord] = {}       # xref -> record
         self.by_family: dict[str, FontRecord] = {}     # css_name -> record
+        self.by_digest: dict[bytes, FontRecord] = {}   # program md5 -> record
         self._css_blocks: list[str] = []
         self._buffers: dict[str, tuple[bytes, str]] = {}   # css_name -> (program, ext)
         self._faces: dict[str, fitz.Font | None] = {}
@@ -208,17 +276,18 @@ class FontLibrary:
         return {ch for ch in set(text) if not ch.isspace() and ord(ch) not in points}
 
     def sibling_with(self, basefont: str, char: str) -> str | None:
-        """Another embedded face of the same family and style that can draw ``char``.
+        """Another embedded subset of the same face that can draw ``char``.
 
         A subset keeps only the glyphs the document used, so "(" may be missing
         from one subset of Inter Bold while another has it -- a far closer
         match than a generic fallback font. A face of another weight is not:
-        a regular "+" inside bold text looks thin and out of place.
+        a regular "+" inside bold text looks thin and out of place, and Inter
+        Bold glyphs inside Inter SemiBold text look heavy.
         """
         stem = family_stem(basefont)
         own = self.record_for(basefont)
         for record in self.by_family.values():
-            if own is not None and (record.bold, record.italic) != (own.bold, own.italic):
+            if own is not None and (record.weight, record.italic) != (own.weight, own.italic):
                 continue
             if record.embeddable and family_stem(record.basefont) == stem and record.css_name != css_family_for(basefont):
                 points = self.drawable(record.css_name)
@@ -230,22 +299,120 @@ class FontLibrary:
         """The document font of the same family with the requested style.
 
         Turning a run bold should switch Inter to Inter-Bold rather than ask the
-        layout engine to smear the regular face. Falls back to ``basefont``.
+        layout engine to smear the regular face. When the style does not
+        change, the face does not change either: Inter Medium stays Inter
+        Medium, never "some other non-bold Inter". Falls back to ``basefont``.
         """
         stem = family_stem(basefont)
         current = self.record_for(basefont)
-        if current and current.bold == bold and current.italic == italic:
+        same_style = current is not None and current.bold == bold and current.italic == italic
+        if same_style and current.embeddable:
             return basefont
+        if current is not None and current.bold == bold:
+            target = current.weight          # only the slant changes: Light -> Light Italic
+        else:
+            target = 700 if bold else 400
         candidates = [
             record for record in self.by_family.values()
             if record.embeddable and record.bold == bold and record.italic == italic
             and family_stem(record.basefont) == stem
         ]
+        if same_style:
+            # The face itself cannot be re-used: only another subset of it will do.
+            candidates = [record for record in candidates if record.weight == current.weight]
         if not candidates:
             return basefont
-        # Several subsets of one face: the one that draws the most characters.
-        best = max(candidates, key=lambda record: len(self.drawable(record.css_name) or ()))
+        # The nearest weight; among subsets of one face, the one that draws the most.
+        best = min(
+            candidates,
+            key=lambda record: (abs(record.weight - target), -len(self.drawable(record.css_name) or ())),
+        )
         return best.basefont
+
+    def face_css(self, basefont: str, *, bold: bool, italic: bool) -> tuple[str, str, str]:
+        """``font-family`` / ``font-weight`` / ``font-style`` values for one face.
+
+        A real bold/italic face carries its own style; asking the layout engine
+        for bold on top of it would embolden it a second time. A regular face
+        standing in for bold is emboldened, so the weight still reads right.
+        """
+        record = self.record_for(basefont)
+        has_face = record is not None and record.embeddable
+        weight = "bold" if bold and not (has_face and record.bold) else "normal"
+        slant = "italic" if italic and not (has_face and record.italic) else "normal"
+        return self.font_stack(basefont), weight, slant
+
+    def char_faces(self, textpage: fitz.TextPage) -> dict[tuple[int, float, float], str]:
+        """The exact face drawing each glyph: ``(code, x, y)`` of its origin -> basefont.
+
+        MuPDF keeps the font program behind every extracted character, so the
+        face is recognised by its bytes rather than its (often shared) name.
+        Glyphs whose program is not one of the document's embedded fonts are
+        left out; callers fall back to the name for those.
+        """
+        out: dict[tuple[int, float, float], str] = {}
+        if not self.by_digest:
+            return out
+        known: dict[int, str | None] = {}
+        try:
+            for block in textpage.this:
+                if block.m_internal.type != mupdf.FZ_STEXT_BLOCK_TEXT:
+                    continue
+                for line in block:
+                    for char in line:
+                        font = char.m_internal.font
+                        key = int(font.this)
+                        if key not in known:
+                            known[key] = self._face_of(font)
+                        face = known[key]
+                        if face is not None:
+                            origin = char.m_internal.origin
+                            out[(char.m_internal.c, round(origin.x, 2), round(origin.y, 2))] = face
+        except Exception:
+            return {}    # an unexpected binding: names will have to do
+        return out
+
+    def unreusable_face(self, name: str, flags: int = 0) -> FontRecord | None:
+        """The face behind a glyph whose program is not one of the embedded ones.
+
+        Such a glyph is drawn by a font the file does not embed (or embeds in a
+        form that cannot be re-used), so of the faces sharing its name it is one
+        of those -- never the embedded Inter Bold that happens to share "Inter".
+        """
+        raw = strip_subset_tag(name)
+        candidates = [r for r in self.records.values() if r.raw == raw and not r.embeddable]
+        if not candidates:
+            return None
+        bold, italic = guess_style(name, flags)
+        return next((r for r in candidates if (r.bold, r.italic) == (bold, italic)), candidates[0])
+
+    def _face_of(self, font) -> str | None:
+        buffer = font.buffer
+        if not buffer:
+            return None
+        data = mupdf.FzBuffer(mupdf.ll_fz_keep_buffer(buffer)).fz_buffer_extract_copy()
+        record = self.by_digest.get(hashlib.md5(data).digest())
+        return record.basefont if record else None
+
+    def display_name(self, basefont: str) -> str:
+        """A label for the face, e.g. "Inter Regular" or "Inter SemiBold Italic".
+
+        Built from the program's own family name and weight, so it reads the
+        same before and after an edit, although the rewritten face is filed
+        under a different PDF name ("Inter" becomes "Inter Bold").
+        """
+        record = self.record_for(basefont)
+        if record is None:
+            return strip_subset_tag(basefont)
+        named = record.program if record.program and not record.program.lower().startswith("unnamed") else record.raw
+        family, previous = named, None
+        while previous != family:
+            previous = family
+            family = _DISPLAY_STYLE_RE.sub("", family).strip(" -_,")
+        style = weight_name(record.weight)
+        if record.italic:
+            style = "Italic" if style == "Regular" else style + " Italic"
+        return "{0} {1}".format(family or record.raw, style)
 
     def generic_family(self, basefont: str) -> str:
         """The CSS generic family closest to ``basefont``."""
@@ -272,39 +439,55 @@ class FontLibrary:
         ext = (info[1] or "n/a").lower()
         family = strip_subset_tag(basefont)
         bold, italic = guess_style(basefont)
-        css_name = css_family_for(basefont)
-        embeddable = False
+        weight: int | None = None
+        digest: bytes | None = None
+        buffer, real_ext = b"", ext
 
-        taken = self.by_family.get(css_name)
-        if ext in _EMBEDDABLE_EXT:
+        if ext != "n/a":
             try:
                 _name, real_ext, _ftype, buffer = doc.extract_font(xref)
-                if buffer and len(buffer) > 64:
-                    # The program knows its own style even when the name does
-                    # not ("Inter" for both Inter Regular and Inter Bold).
-                    try:
-                        program = fitz.Font(fontbuffer=buffer)
-                        bold, italic = bold or bool(program.is_bold), italic or bool(program.is_italic)
-                    except Exception:
-                        pass
-                    if taken is not None and taken.embeddable:
-                        # Another font already has this name (pypdf names every
-                        # face of a family the same): give this one its own.
-                        basefont = self._distinct_name(family, bold, italic, xref)
-                        family = strip_subset_tag(basefont)
-                        css_name = css_family_for(basefont)
-                        taken = None
-                    filename = "{0}.{1}".format(css_name, real_ext or ext)
-                    self.archive.add(buffer, filename)
-                    self._buffers[css_name] = (buffer, (real_ext or ext).lower())
-                    self._css_blocks.append(
-                        '@font-face {{ font-family: "{0}"; src: url("{1}"); }}'.format(
-                            css_name, filename
-                        )
-                    )
-                    embeddable = True
             except Exception:
-                embeddable = False
+                buffer = b""
+        embeddable = False
+        program_name = ""
+        if buffer and len(buffer) > 64:
+            digest = hashlib.md5(buffer).digest()
+            if ext in _EMBEDDABLE_EXT:
+                embeddable = True
+                # The program knows its own style even when the name does
+                # not ("Inter" for both Inter Regular and Inter Bold).
+                try:
+                    program = fitz.Font(fontbuffer=buffer)
+                    bold, italic = bold or bool(program.is_bold), italic or bool(program.is_italic)
+                    program_name = program.name or ""
+                except Exception:
+                    pass
+                weight = sfnt_weight(buffer)
+                if weight is not None and weight >= 600:
+                    bold = True
+        if weight is None:
+            weight = guess_weight(basefont, bold)
+
+        css_name = css_family_for(basefont)
+        taken = self.by_family.get(css_name)
+        if taken is not None:
+            # Another face already has this name (pypdf names every face of a
+            # family the same). Each face keeps a key of its own; the plain
+            # name goes to the one whose program can be re-used.
+            if embeddable and not taken.embeddable:
+                self._rekey(taken)
+            else:
+                basefont = self._distinct_name(family, weight, italic, xref)
+                family = strip_subset_tag(basefont)
+                css_name = css_family_for(basefont)
+
+        if embeddable:
+            filename = "{0}.{1}".format(css_name, real_ext or ext)
+            self.archive.add(buffer, filename)
+            self._buffers[css_name] = (buffer, (real_ext or ext).lower())
+            self._css_blocks.append(
+                '@font-face {{ font-family: "{0}"; src: url("{1}"); }}'.format(css_name, filename)
+            )
 
         record = FontRecord(
             xref=xref,
@@ -317,14 +500,33 @@ class FontLibrary:
             italic=italic,
             serif=looks_serif(basefont),
             mono=bool(_MONO_RE.search(family)),
+            weight=weight,
+            digest=digest,
+            raw=strip_subset_tag(info[3] or "Font"),
+            program=program_name,
         )
         self.records[xref] = record
-        # Keep the first embedded record for a given name.
-        if taken is None or (embeddable and not taken.embeddable):
-            self.by_family[css_name] = record
+        self.by_family[css_name] = record
+        if digest is not None:
+            # The same program embedded twice is the same face: keep the first.
+            current = self.by_digest.get(digest)
+            if current is None or (embeddable and not current.embeddable):
+                self.by_digest[digest] = record
 
-    def _distinct_name(self, family: str, bold: bool, italic: bool, xref: int) -> str:
-        style = ("Bold" if bold else "") + ("Italic" if italic else "") or "Regular"
+    def _rekey(self, record: FontRecord) -> None:
+        """Move a face that cannot be re-used off its plain name (it has no CSS yet)."""
+        name = self._distinct_name(record.family, record.weight, record.italic, record.xref)
+        moved = replace(record, basefont=name, family=strip_subset_tag(name), css_name=css_family_for(name))
+        del self.by_family[record.css_name]
+        self.by_family[moved.css_name] = moved
+        self.records[record.xref] = moved
+        if record.digest is not None and self.by_digest.get(record.digest) is record:
+            self.by_digest[record.digest] = moved
+
+    def _distinct_name(self, family: str, weight: int, italic: bool, xref: int) -> str:
+        style = weight_name(weight)
+        if italic:
+            style = "Italic" if style == "Regular" else style + "Italic"
         name = "{0}-{1}".format(family, style)
         if css_family_for(name) in self.by_family:
             name = "{0}#{1}".format(name, xref)

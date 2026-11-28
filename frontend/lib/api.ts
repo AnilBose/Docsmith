@@ -14,6 +14,7 @@ import type {
   SpellIssue,
   TextEdit,
   TextRun,
+  TextStyleInput,
 } from "./types";
 
 /** Same-origin: next.config.mjs rewrites /api to the local Python service. */
@@ -136,6 +137,25 @@ export const api = {
     request<{ applied: number; document: DocumentSummary }>(
       `/api/documents/${id}/text/edit`,
       json({ edits }),
+    ),
+
+  /**
+   * Change the style or case of selected runs. Runs inside one paragraph are
+   * rewritten with their whole line, so the line stays one piece.
+   */
+  restyleText: (
+    id: string,
+    payload: {
+      page: number;
+      spanIds: string[];
+      style?: TextStyleInput;
+      case?: "upper" | "lower" | "title" | "sentence" | "toggle";
+      version?: number;
+    },
+  ) =>
+    request<{ applied: number; warnings?: string[]; document: DocumentSummary }>(
+      `/api/documents/${id}/text/restyle`,
+      json(payload),
     ),
 
   /** Rewrite a whole paragraph; the content after it reflows across pages. */

@@ -67,13 +67,22 @@ class Span:
     block_id: str
     char_start: int          # offset into PageIndex.text
     char_end: int
+    # The exact document face drawing this run, as a FontLibrary key. ``font``
+    # is only the name MuPDF reports, which several faces may share.
+    face: str = ""
+    # The face's own style, when the face is known.
+    face_style: tuple[bool, bool] | None = None
 
     @property
     def bold(self) -> bool:
+        if self.face_style is not None:
+            return self.face_style[0]
         return fontsvc.guess_style(self.font, self.flags)[0]
 
     @property
     def italic(self) -> bool:
+        if self.face_style is not None:
+            return self.face_style[1]
         return fontsvc.guess_style(self.font, self.flags)[1]
 
 
@@ -126,7 +135,10 @@ def build_index(session: DocumentSession, pno: int) -> PageIndex:
         return cached
 
     page = _get_page(session, pno)
-    raw = page.get_text("rawdict")
+    library = fontsvc.build_library(session)
+    textpage = page.get_textpage(flags=fitz.TEXTFLAGS_RAWDICT)
+    raw = page.get_text("rawdict", textpage=textpage)
+    faces = library.char_faces(textpage)
     index = PageIndex(page=pno)
     parts: list[str] = []
     cursor = 0
@@ -158,13 +170,21 @@ def build_index(session: DocumentSession, pno: int) -> PageIndex:
                 parts.append(span_text)
 
                 size = float(span.get("size", 0) or 0)
+                font = span.get("font", "") or ""
+                first = span_chars[0]
+                origin = first.get("origin", (0, 0))
+                face = faces.get((ord(first.get("c", " ")[:1] or " "), round(origin[0], 2), round(origin[1], 2)))
+                if face:
+                    record = library.record_for(face)
+                else:
+                    record = library.unreusable_face(font, int(span.get("flags", 0) or 0))
                 index.spans[span_id] = Span(
                     span_id=span_id,
                     page=pno,
                     text=span_text,
                     bbox=fitz.Rect(span["bbox"]),
                     origin=tuple(span.get("origin", (0, 0))),
-                    font=span.get("font", "") or "",
+                    font=font,
                     size=size,
                     color=int(span.get("color", 0) or 0),
                     flags=int(span.get("flags", 0) or 0),
@@ -174,6 +194,8 @@ def build_index(session: DocumentSession, pno: int) -> PageIndex:
                     block_id=block_id,
                     char_start=start,
                     char_end=cursor,
+                    face=record.basefont if record else font,
+                    face_style=(record.bold, record.italic) if record else None,
                 )
                 index.order.append(span_id)
                 block_spans.append(span_id)
@@ -208,8 +230,8 @@ def serialize_layout(session: DocumentSession, pno: int) -> dict:
 
     spans_out = []
     for span in index.span_list():
-        bold, italic = fontsvc.guess_style(span.font, span.flags)
-        face = library.variant(span.font, bold=bold, italic=italic)
+        bold, italic = span.bold, span.italic
+        face = library.variant(span.face, bold=bold, italic=italic)
         record = library.record_for(face)
         spans_out.append(
             {
@@ -219,8 +241,9 @@ def serialize_layout(session: DocumentSession, pno: int) -> dict:
                 "text": span.text,
                 "bbox": [span.bbox.x0, span.bbox.y0, span.bbox.x1, span.bbox.y1],
                 "origin": list(span.origin),
-                "font": span.font,
-                "fontFamily": fontsvc.strip_subset_tag(span.font),
+                # The exact face, sent back unchanged with edits so they keep it.
+                "font": span.face,
+                "fontFamily": library.display_name(span.face),
                 "fontId": fontsvc.css_family_for(face),
                 "size": round(span.size, 3),
                 "color": rgb_to_hex(span.color),
@@ -294,13 +317,12 @@ class TextStyle:
 
     @classmethod
     def from_span(cls, span: Span) -> "TextStyle":
-        bold, italic = fontsvc.guess_style(span.font, span.flags)
         return cls(
-            font=span.font,
+            font=span.face or span.font,
             size=span.size or 11.0,
             color=rgb_to_hex(span.color),
-            bold=bold,
-            italic=italic,
+            bold=span.bold,
+            italic=span.italic,
         )
 
 
@@ -314,14 +336,14 @@ def build_css(style: TextStyle, library: fontsvc.FontLibrary, line_box_px: float
     if style.strike:
         decorations.append("line-through")
 
+    face = library.variant(style.font, bold=style.bold, italic=style.italic)
+    family, weight, slant = library.face_css(face, bold=style.bold, italic=style.italic)
     rules = [
-        "font-family: {0};".format(
-            library.font_stack(library.variant(style.font, bold=style.bold, italic=style.italic))
-        ),
+        "font-family: {0};".format(family),
         "font-size: {0:.4f}px;".format(style.size),
         "color: {0};".format(style.color or "#000000"),
-        "font-weight: {0};".format("bold" if style.bold else "normal"),
-        "font-style: {0};".format("italic" if style.italic else "normal"),
+        "font-weight: {0};".format(weight),
+        "font-style: {0};".format(slant),
         "text-align: {0};".format(_ALIGN_CSS.get(style.align, "left")),
         "margin: 0; padding: 0;",
         "white-space: pre-wrap;",
@@ -442,19 +464,47 @@ def line_box_for(style: TextStyle, span: Span | None) -> float | None:
     return natural * max(style.line_height, 0.1)
 
 
-def erase_rects(page: fitz.Page, rects: Iterable[fitz.Rect]) -> None:
-    """Remove the glyphs under ``rects`` without disturbing anything else."""
+def erase_rects(page: fitz.Page, rects: Iterable[fitz.Rect], keep: Sequence[fitz.Rect] = ()) -> None:
+    """Remove the glyphs under ``rects`` without disturbing anything else.
+
+    ``keep`` holds the boxes of glyphs that must survive. MuPDF removes every
+    glyph the redaction area overlaps even slightly, so the padding is pulled
+    back from them: rewriting the value of "Cloud & DevOps: AWS ..." must not
+    take the colon of the label with it.
+    """
     applied = False
     for rect in rects:
-        area = fitz.Rect(rect)
-        if area.is_empty or area.is_infinite:
+        rect = fitz.Rect(rect)
+        if rect.is_empty or rect.is_infinite:
             continue
         # A hair of padding catches anti-aliased side bearings.
-        area = fitz.Rect(area.x0 - 0.35, area.y0 - 0.2, area.x1 + 0.35, area.y1 + 0.2)
+        area = fitz.Rect(rect.x0 - 0.35, rect.y0 - 0.2, rect.x1 + 0.35, rect.y1 + 0.2)
+        for box in keep:
+            if not area.intersects(box):
+                continue
+            cx, cy = (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2
+            # Pull the nearest padded side back, never into the rect itself.
+            if cx < rect.x0:
+                area.x0 = max(area.x0, min(box.x1, rect.x0))
+            elif cx > rect.x1:
+                area.x1 = min(area.x1, max(box.x0, rect.x1))
+            elif cy < rect.y0:
+                area.y0 = max(area.y0, min(box.y1, rect.y0))
+            elif cy > rect.y1:
+                area.y1 = min(area.y1, max(box.y0, rect.y1))
         page.add_redact_annot(area)   # no fill -> background is preserved
         applied = True
     if applied:
         page.apply_redactions(**_REDACT_KWARGS)
+
+
+def kept_glyphs(index: PageIndex, erased: Iterable[Char]) -> list[fitz.Rect]:
+    """Boxes of every glyph on the page except ``erased`` (for ``erase_rects``)."""
+    def key(char: Char) -> tuple:
+        return (char.ch, round(char.bbox.x0, 2), round(char.bbox.y0, 2), round(char.bbox.x1, 2))
+
+    gone = {key(char) for char in erased}
+    return [c.bbox for c in index.chars if not c.bbox.is_empty and key(c) not in gone]
 
 
 # --------------------------------------------------------------------------- #
@@ -499,6 +549,7 @@ def apply_edits(session: DocumentSession, edits: list[dict]) -> dict:
 
             # --- phase 1: erase everything this batch replaces or deletes ----
             erase: list[fitz.Rect] = []
+            erased: list[Char] = []
             plans: list[dict] = []
             for edit in page_edits:
                 action = edit.get("action", "replace")
@@ -519,11 +570,16 @@ def apply_edits(session: DocumentSession, edits: list[dict]) -> dict:
                 if span_ids:
                     rects = _rects_for_spans(index, span_ids)
                     erase.extend(rects)
+                    for sid in span_ids:
+                        span = index.spans[sid]
+                        erased.extend(index.chars[span.char_start:span.char_end])
                     target = fitz.Rect(*explicit) if explicit else _union(rects)
                     anchor = index.spans[span_ids[0]]
                 else:
                     target = fitz.Rect(*explicit)
                     erase.append(target)
+                    erased.extend(c for c in index.chars if not c.bbox.is_empty and target.contains(
+                        fitz.Point((c.bbox.x0 + c.bbox.x1) / 2, (c.bbox.y0 + c.bbox.y1) / 2)))
                     anchor = None
 
                 if action == "delete":
@@ -533,7 +589,7 @@ def apply_edits(session: DocumentSession, edits: list[dict]) -> dict:
 
                 plans.append({"edit": edit, "rect": target, "span": anchor})
 
-            erase_rects(page, erase)
+            erase_rects(page, erase, kept_glyphs(index, erased))
 
             # --- phase 2: draw replacements ---------------------------------
             for plan in plans:
@@ -700,6 +756,7 @@ def replace(
             page_hits.sort(key=lambda h: h["start"], reverse=True)
 
             erase: list[fitz.Rect] = []
+            erased: list[Char] = []
             plans: list[tuple[fitz.Rect, str, Span]] = []
             for hit in page_hits:
                 anchor_id = hit["spanIds"][0] if hit["spanIds"] else None
@@ -708,12 +765,13 @@ def replace(
                     continue
                 rects = [fitz.Rect(*r) for r in hit["rects"]]
                 erase.extend(rects)
+                erased.extend(index.chars[hit["start"]:hit["end"]])
                 text = (
                     pattern.sub(replacement, hit["text"], count=1) if regex else replacement
                 )
                 plans.append((_union(rects), text, anchor))
 
-            erase_rects(page, erase)
+            erase_rects(page, erase, kept_glyphs(index, erased))
 
             for rect, text, anchor in plans:
                 style = TextStyle.from_span(anchor)

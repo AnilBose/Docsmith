@@ -217,6 +217,132 @@ def same_name_faces() -> None:
           str(heavy and (heavy["font"], heavy["flags"])))
 
 
+def _line_weights(doc, needle: str) -> set[int]:
+    """OS/2 weights of the programs MuPDF really draws a line's glyphs with."""
+    import pymupdf.mupdf as mupdf
+
+    page = doc[0]
+    textpage = page.get_textpage(flags=fitz.TEXTFLAGS_RAWDICT)
+    weight_at = {}
+    for block in textpage.this:
+        if block.m_internal.type != mupdf.FZ_STEXT_BLOCK_TEXT:
+            continue
+        for line in block:
+            for char in line:
+                buffer = char.m_internal.font.buffer
+                data = mupdf.FzBuffer(mupdf.ll_fz_keep_buffer(buffer)).fz_buffer_extract_copy() if buffer else b""
+                origin = char.m_internal.origin
+                weight_at[(char.m_internal.c, round(origin.x, 2), round(origin.y, 2))] = fontsvc.sfnt_weight(data)
+    for b in page.get_text("rawdict", textpage=textpage)["blocks"]:
+        for l in b.get("lines", []):
+            chars = [c for s in l["spans"] for c in s["chars"]]
+            if needle in "".join(c["c"] for c in chars).replace("\xa0", " "):
+                return {weight_at.get((ord(c["c"]), round(c["origin"][0], 2), round(c["origin"][1], 2)))
+                        for c in chars if not c["c"].isspace()}
+    return set()
+
+
+def weights_survive_edits() -> None:
+    """Every weight of a family keeps its own face through repeated edits, even
+    when the PDF gives all of them one name: Light stays Light, SemiBold stays
+    SemiBold, Black stays Black -- never "the other bold (or non-bold) face"."""
+    fonts = {300: "segoeuil.ttf", 400: "segoeui.ttf", 600: "seguisb.ttf", 700: "segoeuib.ttf", 900: "seguibl.ttf"}
+    paths = {w: os.path.join(r"C:\Windows\Fonts", f) for w, f in fonts.items()}
+    if not all(os.path.exists(p) for p in paths.values()):
+        print("  SKIP  needs Segoe UI Light/Regular/Semibold/Bold/Black from C:\\Windows\\Fonts")
+        return
+    doc = fitz.open()
+    page = doc.new_page()
+    # The bold face first, so it is the one that would own the shared name.
+    order = [700, 400, 300, 600, 900]
+    for no, weight in enumerate(order):
+        page.insert_font(fontname="F{0}".format(weight), fontfile=paths[weight])
+        page.insert_text((72, 100 + 30 * no), "Weight {0} line of text".format(weight),
+                         fontname="F{0}".format(weight), fontsize=12)
+    for xref in [f[0] for f in page.get_fonts(full=True)]:
+        doc.xref_set_key(xref, "BaseFont", "/Segoe")
+        descendant = doc.xref_get_key(xref, "DescendantFonts")[1]
+        if descendant.startswith("["):
+            doc.xref_set_key(int(descendant.strip("[]").split()[0]), "BaseFont", "/Segoe")
+    session = store.open(doc.tobytes(), "weights.pdf")
+
+    def labels() -> dict[str, str]:
+        return {s["text"][:10]: s["fontFamily"] for s in textsvc.serialize_layout(session, 0)["spans"]
+                if s["text"].startswith("Weight")}
+
+    before = labels()
+    check("font label names the real face", before.get("Weight 600") == "Segoe UI SemiBold", str(before))
+    for _round in range(2):
+        for weight in order:
+            para = find(session, 0, "Weight {0}".format(weight))
+            runs = para.runs()
+            runs[-1]["text"] += " tie"
+            reflowsvc.edit_paragraph(session, 0, para.id, [runs])
+    saved = fitz.open("pdf", session.doc.tobytes(garbage=3, deflate=True))
+    for weight in order:
+        live = _line_weights(session.doc, "Weight {0}".format(weight))
+        kept = _line_weights(saved, "Weight {0}".format(weight))
+        check("weight {0} keeps its face after two edits and a save".format(weight),
+              live == kept == {weight}, "live {0}, saved {1}".format(live, kept))
+    check("font labels read the same after the edits", labels() == before, "{0} -> {1}".format(before, labels()))
+
+
+def label_and_value_line() -> None:
+    """A résumé line, "Cloud & DevOps: AWS ...", bold label and regular value."""
+    regular, bold = r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\arialbd.ttf"
+    if not (os.path.exists(regular) and os.path.exists(bold)):
+        print("  SKIP  needs Arial regular and bold from C:\\Windows\\Fonts")
+        return
+    from app.routers.text import _restyle_runs
+
+    label, value = "Cloud & DevOps:", " AWS Services, CodeBuild, Docker, GitHub"
+
+    def fresh_session():
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_font(fontname="FB", fontfile=bold)
+        page.insert_font(fontname="FR", fontfile=regular)
+        page.insert_text((72, 100), label, fontname="FB", fontsize=11)
+        page.insert_text((72 + fitz.Font(fontfile=bold).text_length(label, 11), 100), value, fontname="FR", fontsize=11)
+        page.insert_text((72, 140), "Databases: DynamoDB, MongoDB", fontname="FR", fontsize=11)
+        return store.open(doc.tobytes(), "skills.pdf")
+
+    def line_paragraphs(session):
+        return [p for p in paragraphs(session, 0) if "DevOps" in p.plain_text() or "AWS" in p.plain_text()]
+
+    def value_ids(session):
+        index = textsvc.build_index(session, 0)
+        return [s.span_id for s in index.span_list() if "AWS" in s.text]
+
+    session = fresh_session()
+    check("label and value are one paragraph", len(line_paragraphs(session)) == 1,
+          str([p.plain_text() for p in line_paragraphs(session)]))
+
+    # Editing only the value must not erase the label's colon next to it.
+    index = textsvc.build_index(session, 0)
+    span = next(s for s in index.span_list() if "AWS" in s.text)
+    textsvc.apply_edits(session, [{"page": 0, "action": "replace", "spanIds": [span.span_id], "text": span.text, "style": None}])
+    text = session.doc[0].get_text()
+    check("editing the value keeps the label's colon", "DevOps:" in text, repr(text[:80]))
+
+    # Restyling only the value rewrites the whole line, which stays one piece.
+    session = fresh_session()
+    _restyle_runs(session, 0, value_ids(session), {"size": 13, "color": "#1f3a93"}, None)
+    paras = line_paragraphs(session)
+    runs = paras[0].runs() if paras else []
+    check("restyled value keeps the line one paragraph", len(paras) == 1, str([p.plain_text() for p in paras]))
+    check("only the value changed", len(runs) >= 2 and runs[0]["text"].startswith("Cloud") and runs[0]["bold"]
+          and abs(runs[0]["size"] - 11) < 0.1 and abs(runs[1]["size"] - 13) < 0.1 and runs[1]["color"] == "#1f3a93",
+          str([(r["text"][:12], r["size"], r["color"], r["bold"]) for r in runs]))
+    check("the other line was left alone", any(p.plain_text().startswith("Databases") for p in paragraphs(session, 0)))
+
+    session = fresh_session()
+    _restyle_runs(session, 0, value_ids(session), {}, "upper")
+    text = session.doc[0].get_text()
+    check("case change on the value only", "Cloud & DevOps: AWS SERVICES, CODEBUILD" in text.replace("\xa0", " "), repr(text[:80]))
+    check("case change keeps the line one paragraph", len(line_paragraphs(session)) == 1)
+
+
 def main() -> int:
     print("\n[1] Paragraph detection")
     session = fresh()
@@ -347,6 +473,10 @@ def main() -> int:
 
     print("\n[8] Faces that share one name")
     same_name_faces()
+    weights_survive_edits()
+
+    print("\n[8b] A bold label and the text after it")
+    label_and_value_line()
 
     print("\n[9] Styling, undo and safety")
     session = fresh()

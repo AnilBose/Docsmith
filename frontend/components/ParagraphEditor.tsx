@@ -65,7 +65,7 @@ export default function ParagraphEditor({
     for (const run of paragraph.runs) {
       if (!run.fontId || !run.familyId || seen.has(run.fontId) || !embeddedFonts.has(run.fontId)) continue;
       seen.add(run.fontId);
-      void loadDocumentFont(docId, run.fontId, run.familyId, !!run.bold, !!run.italic);
+      void loadDocumentFont(docId, run.fontId, run.familyId, runWeight(run), !!run.italic);
     }
   }, [docId, paragraph, embeddedFonts]);
 
@@ -213,12 +213,14 @@ function runElement(run: TextRun, docId: string): HTMLSpanElement {
   span.dataset.font = run.font ?? "";
   span.dataset.size = String(run.size ?? 11);
   span.dataset.color = run.color ?? "#000000";
+  span.dataset.weight = String(runWeight(run));
+  span.dataset.bold = run.bold ? "1" : "";
   if (run.spaceWidth) span.dataset.spaceWidth = String(run.spaceWidth);
   const size = run.size ?? 11;
   const style = span.style;
   style.fontSize = `${size}px`;
   style.color = run.color ?? "#000000";
-  style.fontWeight = run.bold ? "700" : "400";
+  style.fontWeight = String(runWeight(run));
   style.fontStyle = run.italic ? "italic" : "normal";
   style.fontFamily = run.familyId
     ? `"${documentFontFamily(docId, run.familyId)}", Arial, Helvetica, sans-serif`
@@ -228,6 +230,10 @@ function runElement(run: TextRun, docId: string): HTMLSpanElement {
     style.letterSpacing = `${Math.max(run.spaceWidth - 0.28 * size, 0)}px`;
   }
   return span;
+}
+
+function runWeight(run: TextRun): number {
+  return run.weight ?? (run.bold ? 700 : 400);
 }
 
 /** True when the caret sits before the first character, with nothing selected. */
@@ -316,12 +322,16 @@ function styleOf(element: Element, text: string): TextRun {
   // Keep the document's exact size unless the user really changed it.
   const size = Number.isFinite(declared) && Math.abs(measured - declared) < 0.05 ? declared : round(measured);
   const color = toHex(computed.color);
+  // Keep the face's own bold flag unless the user changed the weight (Ctrl+B):
+  // Inter SemiBold is bold at 600, and a face named bold may be drawn at 400.
+  const weight = Number(computed.fontWeight);
+  const sameWeight = source?.dataset.weight !== undefined && weight === Number(source.dataset.weight);
   const run: TextRun = {
     text,
     font: source?.dataset.font || undefined,
     size,
     color: source && toHex(source.style.color) === color ? source.dataset.color : color,
-    bold: Number(computed.fontWeight) >= 600,
+    bold: sameWeight ? source?.dataset.bold === "1" : weight >= 600,
     italic: computed.fontStyle === "italic" || computed.fontStyle === "oblique",
     underline: decorated(element, "underline"),
     strike: decorated(element, "line-through"),

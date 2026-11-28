@@ -55,6 +55,8 @@ export interface TextRun {
   color?: string;
   bold?: boolean;
   italic?: boolean;
+  /** The face's real CSS weight (300 for Inter Light, 600 for SemiBold); sent by the server. */
+  weight?: number;
   underline?: boolean;
   strike?: boolean;
   /** A single space of exactly this width (a fixed gap in the original layout). */

@@ -71,6 +71,15 @@ class ParagraphPayload(BaseModel):
     lift: float = Field(default=0.0, ge=0, le=2000)
 
 
+class RestylePayload(BaseModel):
+    page: int = Field(ge=0)
+    spanIds: list[str] = Field(min_length=1, max_length=5000)
+    # Only the properties the user changed; the rest stay as the runs have them.
+    style: StylePayload | None = None
+    case: Literal["upper", "lower", "title", "sentence", "toggle"] | None = None
+    version: int | None = None
+
+
 class SearchPayload(BaseModel):
     query: str
     regex: bool = False
@@ -187,6 +196,39 @@ def replace(doc_id: str, payload: ReplacePayload = Body(...)):
     return {**result, "document": summarize(session)}
 
 
+def _restyle_runs(session, page: int, span_ids: list[str], style: dict, case: str | None) -> dict:
+    """Restyle runs; inside one paragraph the whole line is rewritten as one piece."""
+    with session.lock:
+        result = reflowsvc.restyle_spans(session, page, span_ids, style, case)
+        if result is not None:
+            return result
+        # Runs spread over several paragraphs (or loose text): edit them one by one.
+        index = textsvc.build_index(session, page)
+        edits = []
+        for sid in span_ids:
+            span = index.spans.get(sid)
+            if span is None:
+                continue
+            text = textsvc.change_case(span.text, case) if case else span.text
+            edits.append({"page": page, "action": "replace", "spanIds": [sid], "text": text, "style": style or None})
+        if not edits:
+            raise DocumentError("This text has changed. Reload the page and try again.")
+        return textsvc.apply_edits(session, edits)
+
+
+@router.post("/restyle")
+def restyle(doc_id: str, payload: RestylePayload = Body(...)):
+    """Change the style or case of selected runs, keeping their line in one piece."""
+    session = get_session(doc_id)
+    if payload.version is not None and payload.version != session.version:
+        raise HTTPException(
+            status_code=409, detail="The document changed since this page was loaded. Try again."
+        )
+    style = payload.style.model_dump(exclude_none=True) if payload.style else {}
+    result = _guard(lambda: _restyle_runs(session, payload.page, payload.spanIds, style, payload.case))
+    return {**result, "document": summarize(session)}
+
+
 @router.post("/case")
 def change_case(doc_id: str, payload: dict = Body(...)):
     """Apply a capitalisation change to a set of existing text runs."""
@@ -196,6 +238,10 @@ def change_case(doc_id: str, payload: dict = Body(...)):
     span_ids = payload.get("spanIds") or []
     if not span_ids:
         raise HTTPException(status_code=400, detail="Select some text first.")
+
+    if mode in ("upper", "lower", "title", "sentence", "toggle"):
+        result = _guard(lambda: _restyle_runs(session, page, span_ids, {}, mode))
+        return {**result, "document": summarize(session)}
 
     index = _guard(lambda: textsvc.build_index(session, page))
     edits = []

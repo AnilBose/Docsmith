@@ -502,7 +502,7 @@ function StatusBar() {
 
   const hints: Record<string, string> = {
     select: "Click an object to select it",
-    editText: "Click a paragraph to select it · double-click to edit it; the text after it reflows",
+    editText: "Click a paragraph to select it, click again to pick one part · double-click to edit it; the text after it reflows",
     addText: "Drag a box on the page, then type the text",
     editImage: "Drag an image to move it · pull a handle to resize",
     addImage: "Drag a box to place an image",

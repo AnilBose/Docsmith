@@ -6,8 +6,11 @@ import { api } from "./api";
  *
  * Faces of one family (Inter, Inter-Bold) are registered under a single
  * family name with their real weight and style, so bold text uses the bold
- * face and Ctrl+B switches faces instead of smearing the regular one. Ids are
- * only unique within a document, so the family name carries the document id.
+ * face and Ctrl+B switches faces instead of smearing the regular one. The
+ * weight is the face's own (300, 500, 600...), not just "bold or not": two
+ * faces registered at one weight would make the browser draw Inter Medium
+ * text with Inter Regular. Ids are only unique within a document, so the
+ * family name carries the document id.
  *
  * Each face is limited to the characters it really draws (the server sends
  * them as a unicode-range): subsets often map "x" or "+" to an empty glyph,
@@ -24,7 +27,7 @@ export function loadDocumentFont(
   docId: string,
   fontId: string,
   familyId: string,
-  bold: boolean,
+  weight: number,
   italic: boolean,
 ): Promise<boolean> {
   const family = documentFontFamily(docId, familyId);
@@ -36,7 +39,7 @@ export function loadDocumentFont(
         if (!response.ok) return false;
         const range = response.headers.get("X-Unicode-Range");
         const face = new FontFace(family, await response.arrayBuffer(), {
-          weight: bold ? "700" : "400",
+          weight: String(weight),
           style: italic ? "italic" : "normal",
           ...(range ? { unicodeRange: range } : {}),
         });

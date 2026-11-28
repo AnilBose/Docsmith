@@ -494,18 +494,10 @@ def _escape(text: str, keep_hyphenated: bool) -> str:
 
 
 def _face_rules(library: fontsvc.FontLibrary, font: str, style: textsvc.TextStyle) -> list[str]:
-    """``font-family`` / ``font-weight`` / ``font-style`` for one face.
-
-    A real bold/italic face carries its own style; asking the layout engine
-    for bold on top of it would embolden it a second time. A regular face
-    standing in for bold is emboldened, so the weight still reads right.
-    """
-    record = library.record_for(font)
-    has_face = record is not None and record.embeddable
-    weight = "bold" if style.bold and not (has_face and record.bold) else "normal"
-    slant = "italic" if style.italic and not (has_face and record.italic) else "normal"
+    """``font-family`` / ``font-weight`` / ``font-style`` for one face."""
+    family, weight, slant = library.face_css(font, bold=style.bold, italic=style.italic)
     return [
-        "font-family: {0}".format(library.font_stack(font)),
+        "font-family: {0}".format(family),
         "font-weight: {0}".format(weight),
         "font-style: {0}".format(slant),
     ]
@@ -792,15 +784,20 @@ class _Flow:
         below = _strips(_groups(moving), snap, width, old_bottom)
 
         erase = para.erase_rects()
+        erased = [char for no in range(len(para.lines)) for char in para.editable_chars(no)]
+        index = textsvc.build_index(self.session, pno)
         if (deleting or marker_moves) and para.marker is not None:
             erase.append(fitz.Rect(para.marker.bbox))
+            erased += [c for c in index.chars if not c.bbox.is_empty and para.marker.bbox.contains(
+                fitz.Point((c.bbox.x0 + c.bbox.x1) / 2, (c.bbox.y0 + c.bbox.y1) / 2))]
+        keep = textsvc.kept_glyphs(index, erased)
         # Erasing the old glyphs also deletes links on them (a URL in a contact
         # line); they go back once the new text is drawn.
         own_links = [
             link for link in snap[0].get_links()
             if not deleting and any(fitz.Rect(link["from"]).intersects(rect) for rect in own)
         ]
-        textsvc.erase_rects(page, erase)
+        textsvc.erase_rects(page, erase, keep)
         self.changed.add(pno)
 
         if not reflow:
@@ -927,6 +924,24 @@ def _is_own(element: Element, own: list[fitz.Rect]) -> bool:
     return any((element.rect & rect).get_area() >= 0.6 * area for rect in own)
 
 
+def _absent_faces(library: fontsvc.FontLibrary, items: list[list[dict]], base: textsvc.TextStyle) -> list[str]:
+    """Document faces the edited runs ask for that cannot be drawn with their own program."""
+    names: list[str] = []
+    for item in items:
+        for run in item:
+            if not run.get("text", "").strip():
+                continue
+            style = textsvc.TextStyle.from_payload(run, base)
+            record = library.record_for(library.variant(style.font, bold=style.bold, italic=style.italic))
+            if record is not None and not record.embeddable:
+                label = "{0} {1}".format(record.raw, fontsvc.weight_name(record.weight))
+                if record.italic:
+                    label += " Italic"
+                if label not in names:
+                    names.append(label)
+    return names
+
+
 def _normalise(items: list[list[dict]]) -> list[list[dict]]:
     out = [[dict(run) for run in item if run.get("text")] for item in items]
     while out and not any(run["text"].strip() for run in out[-1]):
@@ -988,6 +1003,12 @@ def edit_paragraph(
                 snap.close()
 
         warnings = list(flow.warnings)
+        absent = _absent_faces(library, items, base)
+        if absent:
+            warnings.append(
+                "{0} {1} not embedded in this file in a form that can be re-used, so the edited text "
+                "uses a similar font.".format(", ".join(absent), "is" if len(absent) == 1 else "are")
+            )
         if flow.missing:
             warnings.append(
                 "The document's embedded font has no glyph for {0}; a similar font was used for "
@@ -1007,3 +1028,56 @@ def edit_paragraph(
             "pagesAdded": flow.added,
             "warnings": warnings,
         }
+
+
+# Run styles the paragraph writer carries; anything else (line height, letter
+# spacing) is left to the single-run editor.
+_RUN_STYLE_KEYS = ("font", "size", "color", "bold", "italic", "underline", "strike")
+
+
+def restyle_spans(
+    session: DocumentSession,
+    pno: int,
+    span_ids: list[str],
+    style: dict | None = None,
+    case: str | None = None,
+) -> dict | None:
+    """Restyle (or change the case of) some runs by rewriting their paragraph.
+
+    Selecting only the value of "Cloud & DevOps: AWS ..." and making it larger
+    used to redraw just that value as a separate piece of text, so the line fell
+    apart into two blocks. Rewriting the whole paragraph with only those runs
+    changed keeps the line one piece, and the other runs keep their faces.
+
+    Returns ``None`` when this does not apply (the runs are not all in one
+    paragraph, or the style needs the single-run editor); the caller then falls
+    back to editing the runs on their own.
+    """
+    style = {k: v for k, v in (style or {}).items() if v is not None}
+    if abs(float(style.get("lineHeight", 1) or 1) - 1) > 1e-6 or abs(float(style.get("letterSpacing", 0) or 0)) > 1e-6:
+        return None
+    with session.lock:
+        doc = session.doc
+        if pno < 0 or pno >= doc.page_count or doc[pno].rotation:
+            return None
+        index = textsvc.build_index(session, pno)
+        wanted = [sid for sid in span_ids if sid in index.spans]
+        if not wanted:
+            return None
+        para = next(
+            (p for p in parasvc.build(index, doc[pno]) if set(wanted) <= set(p.span_ids)), None
+        )
+        if para is None:
+            return None
+        patch = {k: style[k] for k in _RUN_STYLE_KEYS if k in style}
+        overrides = {sid: patch for sid in wanted} if patch else {}
+        texts = {}
+        if case:
+            for sid in wanted:
+                text = index.spans[sid].text
+                changed = textsvc.change_case(text, case)
+                if len(changed) == len(text):     # "ß".upper() is two letters
+                    texts[sid] = changed
+        runs = para.runs(overrides=overrides, texts=texts)
+        align = style.get("align") if style.get("align") in ("left", "center", "right", "justify") else None
+        return edit_paragraph(session, pno, para.id, [runs], align=align)

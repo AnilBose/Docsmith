@@ -172,6 +172,16 @@
   background: rgba(20, 115, 230, 0.1);
 }
 
+/* One part of a line (the value after a bold label), selected by clicking a
+   selected line again. Clicks pass through to the line's own box. */
+.part-box {
+  position: absolute;
+  pointer-events: none;
+  border: 1px solid #1473e6;
+  border-radius: 2px;
+  background: rgba(20, 115, 230, 0.14);
+}
+
 .para-editor-frame {
   position: absolute;
   transform-origin: 0 0;

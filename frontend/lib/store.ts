@@ -15,6 +15,7 @@ import type {
   SpellIssue,
   TextEdit,
   TextRun,
+  TextStyleInput,
   ToolMode,
   ViewMode,
   ZoomMode,
@@ -110,6 +111,12 @@ interface EditorState {
     items: TextRun[][],
     version?: number,
     lift?: number,
+  ) => Promise<void>;
+  /** Restyle (or change the case of) runs; a line stays one piece. */
+  restyleText: (
+    page: number,
+    spanIds: string[],
+    change: { style?: TextStyleInput; case?: "upper" | "lower" | "title" | "sentence" | "toggle" },
   ) => Promise<void>;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
@@ -239,6 +246,9 @@ export const useEditor = create<EditorState>((set, get) => ({
       layouts: {},
       images: {},
       currentPage: Math.min(s.currentPage, Math.max(doc.pageCount - 1, 0)),
+      // Span ids are positions on the page: after an edit the same id can name
+      // other text, so a kept selection would highlight the wrong words.
+      selectedSpanIds: s.doc?.id === doc.id && s.doc.version !== doc.version ? [] : s.selectedSpanIds,
     })),
 
   refreshDocument: async () => {
@@ -387,6 +397,24 @@ export const useEditor = create<EditorState>((set, get) => ({
         result.warnings.forEach((warning) => get().notify("info", warning));
       } else {
         get().notify("success", "Paragraph updated");
+      }
+      await get().loadLayout(page, true);
+    });
+  },
+
+  restyleText: async (page, spanIds, change) => {
+    const { doc, layouts } = get();
+    if (!doc || spanIds.length === 0) return;
+    await get().run("Applying style", async () => {
+      const result = await api.restyleText(doc.id, {
+        page,
+        spanIds,
+        ...change,
+        version: layouts[page]?.version,
+      });
+      get().setDocument(result.document);
+      if (result.warnings?.length) {
+        result.warnings.forEach((warning) => get().notify("info", warning));
       }
       await get().loadLayout(page, true);
     });

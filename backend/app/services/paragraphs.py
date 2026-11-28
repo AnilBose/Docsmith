@@ -168,26 +168,59 @@ class Paragraph:
                 best, width = no, chars[-1].bbox.x1 - chars[0].bbox.x0
         return best, width
 
-    def runs(self, only_line: int | None = None) -> list[dict]:
-        """The paragraph as styled runs, soft wraps joined back into spaces."""
+    def runs(
+        self,
+        only_line: int | None = None,
+        overrides: dict[str, dict] | None = None,
+        texts: dict[str, str] | None = None,
+    ) -> list[dict]:
+        """The paragraph as styled runs, soft wraps joined back into spaces.
+
+        ``overrides`` restyles chosen spans (span id -> run style keys such as
+        ``bold`` or ``size``) and ``texts`` gives chosen spans new text of the
+        same length (a case change), so one part of a line -- the value after a
+        bold label -- can change while the line is rewritten as one piece.
+        """
         runs: list[dict] = []
         natural = self.space_width or 0.28 * self.size
+        overrides = overrides or {}
+        texts = texts or {}
+        # Where each character sits inside its span, for the replacement texts.
+        offset: dict[int, int] = {}
+        if texts:
+            for line in self.lines:
+                seen: dict[str, int] = {}
+                for char in line.chars:
+                    offset[id(char)] = seen.get(char.span_id, 0)
+                    seen[char.span_id] = offset[id(char)] + 1
 
         def style_of(span: textsvc.Span) -> dict:
-            bold, italic = fontsvc.guess_style(span.font, span.flags)
-            return {
-                "font": span.font,
+            # The exact face, not the name: faces of one family often share
+            # a name, and an edit must come back in the face it started in.
+            style = {
+                "font": span.face or span.font,
                 "size": round(span.size, 3),
                 "color": textsvc.rgb_to_hex(span.color),
-                "bold": bold,
-                "italic": italic,
+                "bold": span.bold,
+                "italic": span.italic,
             }
+            style.update(overrides.get(span.span_id, {}))
+            return style
+
+        def char_text(char: textsvc.Char) -> str:
+            text = texts.get(char.span_id)
+            if text is None:
+                return char.ch
+            return text[offset.get(id(char), 0)]
+
+        def same(run: dict, style: dict) -> bool:
+            return {k: v for k, v in run.items() if k not in ("text", "spaceWidth")} == style
 
         def push(text: str, span: textsvc.Span) -> None:
             if not text:
                 return
             style = style_of(span)
-            if runs and "spaceWidth" not in runs[-1] and all(runs[-1][k] == v for k, v in style.items()):
+            if runs and "spaceWidth" not in runs[-1] and same(runs[-1], style):
                 runs[-1]["text"] += text
             else:
                 runs.append({"text": text, **style})
@@ -225,7 +258,7 @@ class Paragraph:
                 ):
                     # Words positioned apart without any space glyph.
                     push_space(char.bbox.x0 - previous.bbox.x1, span)
-                push(char.ch, span)
+                push(char_text(char), span)
                 previous = char
         if runs:
             runs[-1]["text"] = runs[-1]["text"].rstrip()
@@ -578,10 +611,14 @@ def serialize(para: Paragraph, library: fontsvc.FontLibrary | None = None) -> di
         # browser can switch between regular and bold of the same family. Some
         # files give every face the same name, so the face is resolved by style.
         face = library.variant(run["font"], bold=bool(run.get("bold")), italic=bool(run.get("italic"))) if library else run["font"]
+        record = library.record_for(face) if library else None
         runs.append({
             **run,
             "fontId": fontsvc.css_family_for(face),
             "familyId": fontsvc.family_stem(run["font"]) or "font",
+            # The face's real weight, so the browser preview can tell Inter
+            # Medium from Inter Regular when both are loaded.
+            "weight": record.weight if record else (700 if run.get("bold") else 400),
         })
     marker = None
     if para.marker is not None:

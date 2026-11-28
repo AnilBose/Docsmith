@@ -61,8 +61,7 @@ function TextProperties() {
   const layout = useEditor((s) => s.layouts[currentPage]);
   const fonts = useEditor((s) => s.fonts);
   const applyEdits = useEditor((s) => s.applyEdits);
-  const setDocument = useEditor((s) => s.setDocument);
-  const run = useEditor((s) => s.run);
+  const restyleText = useEditor((s) => s.restyleText);
 
   const spans = useMemo(
     () => (layout?.spans ?? []).filter((span) => selectedSpanIds.includes(span.id)),
@@ -81,35 +80,14 @@ function TextProperties() {
   async function push(patch: TextStyleInput) {
     const merged = { ...draft, ...patch };
     setDraft(merged);
-    await applyEdits(
-      spans.map((span) => ({
-        page: currentPage,
-        action: "replace" as const,
-        spanIds: [span.id],
-        text: span.text,
-        style: {
-          font: merged.font ?? span.font,
-          size: merged.size ?? span.size,
-          color: merged.color ?? span.color,
-          bold: merged.bold ?? span.bold,
-          italic: merged.italic ?? span.italic,
-          underline: merged.underline ?? false,
-          strike: merged.strike ?? false,
-          align: merged.align ?? "left",
-          lineHeight: merged.lineHeight ?? 1,
-          letterSpacing: merged.letterSpacing ?? 0,
-        },
-      })),
-    );
+    // Only what the user changed: every other property stays as each run has
+    // it, and runs inside one paragraph are rewritten with their whole line,
+    // so changing just the value after a bold label keeps the line in one piece.
+    await restyleText(currentPage, spans.map((span) => span.id), { style: merged });
   }
 
-  async function changeCase(mode: string) {
-    if (!doc) return;
-    await run("Changing case", async () => {
-      const result = await api.changeCase(doc.id, currentPage, selectedSpanIds, mode);
-      setDocument(result.document);
-      await useEditor.getState().loadLayout(currentPage, true);
-    });
+  async function changeCase(mode: "upper" | "lower" | "title" | "sentence" | "toggle") {
+    await restyleText(currentPage, selectedSpanIds, { case: mode });
   }
 
   async function remove() {
@@ -262,7 +240,7 @@ function TextProperties() {
             ["title", "Title"],
             ["sentence", "Sentence"],
             ["toggle", "tOGGLE"],
-          ].map(([mode, label]) => (
+          ].map(([mode, label]) => [mode as "upper" | "lower" | "title" | "sentence" | "toggle", label] as const).map(([mode, label]) => (
             <button
               key={mode}
               type="button"
