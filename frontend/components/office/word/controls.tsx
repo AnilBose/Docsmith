@@ -92,6 +92,149 @@ export function Dropdown({
   );
 }
 
+const MIN_SIZE = 1;
+const MAX_SIZE = 1638; // Word's largest font size
+const showSize = (pt: number) => String(Math.round(pt * 100) / 100);
+
+/**
+ * Font size box, as in Word: type any size (decimals too, e.g. 9.79) and press
+ * Enter, or pick one from the list. Arrow keys step through the list sizes.
+ * Enter and the list put the cursor back in the document; leaving the box
+ * applies what was typed without moving focus.
+ */
+export function FontSizeBox({
+  value,
+  sizes,
+  disabled = false,
+  onApply,
+}: {
+  value: number;
+  sizes: number[];
+  disabled?: boolean;
+  /** `focusDocument`: return the cursor to the text afterwards. */
+  onApply: (pt: number, focusDocument: boolean) => void;
+}) {
+  const [draft, setDraft] = useState(showSize(value));
+  const [editing, setEditing] = useState(false);
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  // Follow the selection while the user is not typing.
+  useEffect(() => {
+    if (!editing) setDraft(showSize(value));
+  }, [value, editing]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+
+  const parse = (text: string): number | null => {
+    const n = Number(text.trim().replace(",", ".").replace(/\s*pt$/i, ""));
+    return Number.isFinite(n) && n >= MIN_SIZE && n <= MAX_SIZE ? Math.round(n * 100) / 100 : null;
+  };
+
+  const commit = (focusDocument: boolean) => {
+    const pt = parse(draft);
+    setEditing(false);
+    setOpen(false);
+    if (pt === null) {
+      setDraft(showSize(value));
+      if (focusDocument) onApply(value, true);
+      return;
+    }
+    setDraft(showSize(pt));
+    if (pt !== Math.round(value * 100) / 100 || focusDocument) onApply(pt, focusDocument);
+  };
+
+  const step = (dir: 1 | -1) => {
+    const current = parse(draft) ?? value;
+    const next = dir > 0 ? sizes.find((n) => n > current + 1e-6) : [...sizes].reverse().find((n) => n < current - 1e-6);
+    if (next === undefined) return;
+    setDraft(showSize(next));
+    setEditing(false);
+    onApply(next, false);
+  };
+
+  const invalid = editing && parse(draft) === null;
+  return (
+    <div ref={rootRef} className="relative ml-1 flex">
+      <input
+        ref={inputRef}
+        type="text"
+        inputMode="decimal"
+        title="Font size (type any size, e.g. 9.79)"
+        aria-label="Font size"
+        disabled={disabled}
+        value={draft}
+        className={`field w-14 rounded-r-none pr-1 ${invalid ? "border-danger" : ""}`}
+        onFocus={(e) => e.currentTarget.select()}
+        onChange={(e) => {
+          setEditing(true);
+          setDraft(e.target.value);
+        }}
+        onBlur={() => {
+          if (editing) commit(false);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commit(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            setEditing(false);
+            setOpen(false);
+            setDraft(showSize(value));
+            onApply(value, true);
+          } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            e.preventDefault();
+            step(e.key === "ArrowUp" ? 1 : -1);
+          }
+        }}
+      />
+      <button
+        type="button"
+        title="Font sizes"
+        aria-label="Font sizes"
+        aria-expanded={open}
+        disabled={disabled}
+        className="field flex w-5 items-center justify-center rounded-l-none border-l-0 px-0"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <ChevronDown />
+      </button>
+      {open && (
+        <div className="absolute left-0 top-full z-40 mt-1 max-h-72 w-[4.75rem] animate-fade-in overflow-y-auto rounded border border-chrome-700 bg-chrome-850 py-1 shadow-panel">
+          {sizes.map((n) => (
+            <button
+              key={n}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setOpen(false);
+                setEditing(false);
+                setDraft(showSize(n));
+                onApply(n, true);
+              }}
+              className={`flex h-6 w-full items-center px-2 text-left text-sm transition-colors hover:bg-chrome-750 ${
+                Math.abs(n - value) < 1e-6 ? "bg-chrome-750 text-white" : "text-chrome-200"
+              }`}
+            >
+              {n}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Swatch grid with an "automatic"/"none" choice and, optionally, a custom colour. */
 export function ColorPanel({
   colors,

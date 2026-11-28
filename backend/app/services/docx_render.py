@@ -15,8 +15,9 @@ went out:
 * tab stops (left, right, centre) and the hanging indent place text as Word
   does; a paragraph that no longer fits continues on the next page.
 
-``to_pdf`` returns ``None`` for documents using anything else (tables, lists
-numbered by Word, text boxes, sections), so the caller can fall back.
+Bullets are Word numbering with one bullet level: the dot is drawn in the
+level's font, followed by its tab. ``to_pdf`` returns ``None`` for documents
+using anything else (tables, numbered lists, text boxes, sections), so the caller can fall back.
 """
 from __future__ import annotations
 
@@ -125,6 +126,7 @@ class Package:
         self.rels = self._rels("word/_rels/document.xml.rels")
         self.fonts = self._fonts()
         self.default_run, self.default_para = self._defaults()
+        self.numbering = self._numbering()
 
     def _rels(self, path: str) -> dict[str, tuple[str, str]]:
         if path not in self.names:
@@ -165,6 +167,35 @@ class Package:
                     data = bytes(b ^ digits[i % 16] for i, b in enumerate(data[:32])) + data[32:]
                 out[(name, *slot)] = data
         return out
+
+    def _numbering(self) -> dict[str, dict[str, etree._Element]]:
+        """numId -> {ilvl: w:lvl} from word/numbering.xml (level overrides included)."""
+        if "word/numbering.xml" not in self.names:
+            return {}
+        root = etree.fromstring(self.zip.read("word/numbering.xml"))
+        abstract = {a.get(_w("abstractNumId")): {l.get(_w("ilvl")): l for l in a.findall("w:lvl", _NS)}
+                    for a in root.findall("w:abstractNum", _NS)}
+        out = {}
+        for num in root.findall("w:num", _NS):
+            levels = dict(abstract.get(_attr(num.find("w:abstractNumId", _NS), "val"), {}))
+            for override in num.findall("w:lvlOverride", _NS):
+                level = override.find("w:lvl", _NS)
+                if level is not None:
+                    levels[override.get(_w("ilvl"))] = level
+            out[num.get(_w("numId"))] = levels
+        return out
+
+    def bullet(self, num_pr) -> etree._Element | None:
+        """The bullet level a paragraph's w:numPr points at; None for no list."""
+        num_id = _attr(num_pr.find("w:numId", _NS), "val")
+        if num_id in (None, "0"):
+            return None
+        level = self.numbering.get(num_id, {}).get(_attr(num_pr.find("w:ilvl", _NS), "val") or "0")
+        if level is None:
+            raise Unsupported("missing numbering")
+        if _attr(level.find("w:numFmt", _NS), "val") != "bullet":
+            raise Unsupported("numbered list")
+        return level
 
     def _defaults(self) -> tuple[RunStyle, Para]:
         run, para = RunStyle(), Para(items=[])
@@ -259,7 +290,7 @@ def _para_props(ppr, para: Para) -> None:
                  for tab in child.findall("w:tab", _NS) if tab.get(_w("val")) != "clear"),
                 key=lambda t: t[1],
             )
-        elif name in ("numPr", "framePr", "sectPr"):
+        elif name in ("framePr", "sectPr"):
             raise Unsupported(name)
 
 
@@ -281,10 +312,26 @@ def _paragraphs(pkg: Package) -> list[Para]:
         ppr = child.find("w:pPr", _NS)
         if ppr is not None and ppr.find("w:pStyle", _NS) is not None:
             raise Unsupported("paragraph style")
+        num_pr = ppr.find("w:numPr", _NS) if ppr is not None else None
+        level = pkg.bullet(num_pr) if num_pr is not None else None
+        if level is not None:
+            _para_props(level.find("w:pPr", _NS), para)
         _para_props(ppr, para)
         for element in child:
             if _local(element) not in _PARA_OK:
                 raise Unsupported(_local(element))
+        if level is not None:
+            # The dot: the paragraph mark's look with the level's own on top.
+            mark = _run_style(ppr.find("w:rPr", _NS), pkg.default_run)
+            style = _run_style(level.find("w:rPr", _NS), mark)
+            text = _attr(level.find("w:lvlText", _NS), "val") or ""
+            if text:
+                para.items.append(Item("text", text, style))
+            suffix = _attr(level.find("w:suff", _NS), "val") or "tab"
+            if suffix == "tab":
+                para.items.append(Item("tab", style=style))
+            elif suffix == "space":
+                para.items.append(Item("text", " ", style))
         _collect(pkg, child, para.items, None)
         out.append(para)
     return out

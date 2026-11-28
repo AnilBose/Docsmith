@@ -360,6 +360,67 @@ def _installed_index() -> dict[tuple[str, bool, bool], list[str]]:
 
 
 
+_LIBRARY: dict[tuple[str, bool, bool], list[tuple[str, str]]] | None = None
+_STYLES = {"regular": (False, False), "bold": (True, False), "italic": (False, True), "bolditalic": (True, True)}
+
+
+def _library_index() -> dict[tuple[str, bool, bool], list[tuple[str, str]]]:
+    """The font library the Word view offers: fonts installed for the editor
+    (its ``fonts`` folder, ``PDFE_FONT_DIRS``, the server's /usr/share/fonts),
+    not every font of the machine it happens to run on."""
+    global _LIBRARY
+    if _LIBRARY is not None:
+        return _LIBRARY
+    import os
+    from fontTools.ttLib import TTFont
+
+    dirs = [d for d in os.environ.get("PDFE_FONT_DIRS", "").split(os.pathsep) if d]
+    dirs.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "fonts"))
+    dirs += ["/usr/share/fonts", "/usr/local/share/fonts"]
+    index: dict[tuple[str, bool, bool], list[tuple[str, str]]] = {}
+    for folder in (d for d in dirs if os.path.isdir(d)):
+        for root, _dirs, files in os.walk(folder):
+            for name in files:
+                if not name.lower().endswith((".ttf", ".otf")):
+                    continue
+                path = os.path.join(root, name)
+                try:
+                    font = TTFont(path, lazy=True)
+                    family = font["name"].getDebugName(1) or ""
+                    style = (font["name"].getDebugName(2) or "Regular").lower()
+                    restricted = "OS/2" in font and font["OS/2"].fsType & 0x0002
+                    font.close()
+                except Exception:
+                    continue
+                if family and not restricted:
+                    key = (family.lower(), "bold" in style, "italic" in style or "oblique" in style)
+                    index.setdefault(key, []).append((path, family))
+    _LIBRARY = index
+    return index
+
+
+def library_families() -> list[dict]:
+    """Library families with the styles each has, for the font list."""
+    families: dict[str, dict] = {}
+    for (key, bold, italic), entries in _library_index().items():
+        name = entries[0][1]
+        entry = families.setdefault(key, {"family": name, "styles": []})
+        entry["styles"].append(next(s for s, v in _STYLES.items() if v == (bold, italic)))
+    return sorted((f for f in families.values() if "regular" in f["styles"]), key=lambda f: f["family"].lower())
+
+
+def library_font(family: str, style: str) -> bytes | None:
+    """One style of a library family as embeddable TrueType (looked up by name only)."""
+    slot = _STYLES.get(style.lower())
+    if slot is None:
+        return None
+    for path, _name in _library_index().get((family.lower(), *slot), []):
+        data = _truetype_file(path)
+        if data:
+            return data
+    return None
+
+
 def _installed(family: str, bold: bool, italic: bool, widths: dict[int, int], needed: set[int]):
     """A complete installed copy of the font with the same letter widths that
     draws every character the PDF's copies draw (a web subset without, say,
@@ -1027,8 +1088,8 @@ def _set(parent, tag: str, **attrs):
 
 def _ppr_order(ppr) -> None:
     """Put pPr children in schema order (Word is strict about it)."""
-    order = ["w:pStyle", "w:keepNext", "w:keepLines", "w:pageBreakBefore", "w:widowControl", "w:tabs",
-             "w:spacing", "w:ind", "w:jc"]
+    order = ["w:pStyle", "w:keepNext", "w:keepLines", "w:pageBreakBefore", "w:widowControl", "w:numPr",
+             "w:tabs", "w:spacing", "w:ind", "w:jc"]
     children = list(ppr)
     children.sort(key=lambda e: order.index(e.tag.replace("{" + _W + "}", "w:")) if e.tag.replace("{" + _W + "}", "w:") in order else len(order))
     for child in children:
@@ -1065,6 +1126,7 @@ class _Writer:
         section.top_margin, section.bottom_margin = Pt(self.top), Pt(self.bottom)
         section.header_distance = section.footer_distance = Pt(0)
         self._image_no = 0
+        self._bullets: dict[tuple, int] = {}
 
     # -------------------------------------------------------------- document
     def build(self) -> bytes:
@@ -1224,8 +1286,12 @@ class _Writer:
         _ppr_order(ppr)
 
         if lead.marker is not None:
-            self._run(p, lead.marker)
-            self._tab(p)
+            # A real Word bullet, not a typed one: Enter at the end of the item
+            # starts the next with the same dot in the same place.
+            num = _set(ppr, "w:numPr")
+            _set(num, "w:ilvl", **{"w:val": 0})
+            _set(num, "w:numId", **{"w:val": self._bullet(lead.marker)})
+            _ppr_order(ppr)
         for no, seg in enumerate(block.segments):
             if no > 0:
                 self._tab(p)
@@ -1253,10 +1319,44 @@ class _Writer:
             else:
                 self._run(p, piece)
 
+    def _bullet(self, marker: Piece) -> int:
+        """The numbering (one bullet level) that draws ``marker`` as it is in the PDF."""
+        key = (marker.text, marker.face, marker.bold, marker.italic, marker.color, marker.size, marker.spacing)
+        if key in self._bullets:
+            return self._bullets[key]
+        numbering = self.doc.part.numbering_part.element
+        abstract_id = 1 + max((int(a.get(qn("w:abstractNumId"))) for a in numbering.findall(qn("w:abstractNum"))),
+                              default=-1)
+        abstract = OxmlElement("w:abstractNum")
+        abstract.set(qn("w:abstractNumId"), str(abstract_id))
+        _set(abstract, "w:multiLevelType", **{"w:val": "singleLevel"})
+        level = _set(abstract, "w:lvl", **{"w:ilvl": 0})
+        _set(level, "w:start", **{"w:val": 1})
+        _set(level, "w:numFmt", **{"w:val": "bullet"})
+        _set(level, "w:lvlText", **{"w:val": marker.text})
+        _set(level, "w:lvlJc", **{"w:val": "left"})
+        self._rpr(level, marker)
+        nums = numbering.findall(qn("w:num"))
+        if nums:
+            nums[0].addprevious(abstract)
+        else:
+            numbering.append(abstract)
+        num = numbering.add_num(abstract_id)
+        self._bullets[key] = num.numId
+        return num.numId
+
     def _run(self, parent, piece: Piece) -> None:
-        face = self.fonts.face(piece.face, piece.bold, piece.italic)
         r = OxmlElement("w:r")
-        rpr = _set(r, "w:rPr")
+        self._rpr(r, piece)
+        t = OxmlElement("w:t")
+        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        t.text = piece.text
+        r.append(t)
+        parent.append(r)
+
+    def _rpr(self, parent, piece: Piece) -> None:
+        face = self.fonts.face(piece.face, piece.bold, piece.italic)
+        rpr = _set(parent, "w:rPr")
         fonts = _set(rpr, "w:rFonts")
         for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
             fonts.set(qn(attr), face.family)
@@ -1275,11 +1375,6 @@ class _Writer:
         _set(rpr, "w:kern", **{"w:val": 2})
         _set(rpr, "w:sz", **{"w:val": half})
         _set(rpr, "w:szCs", **{"w:val": half})
-        t = OxmlElement("w:t")
-        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-        t.text = piece.text
-        r.append(t)
-        parent.append(r)
 
     def _tab(self, p) -> None:
         r = OxmlElement("w:r")

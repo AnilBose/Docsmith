@@ -29,6 +29,27 @@ def capabilities():
     return convsvc.capabilities()
 
 
+@router.get("/fonts")
+def library_fonts():
+    """Fonts the Word view can offer and embed: the server's font library."""
+    from app.services import docx_writer
+
+    return docx_writer.library_families()
+
+
+@router.get("/fonts/{family}/{style}")
+def library_font(family: str, style: str):
+    """One style of a library font, as TrueType the browser and Word can use."""
+    from fastapi.responses import Response
+
+    from app.services import docx_writer
+
+    data = docx_writer.library_font(family, style)
+    if data is None:
+        raise HTTPException(status_code=404, detail="No such font in the library.")
+    return Response(content=data, media_type="font/ttf", headers={"Cache-Control": "public, max-age=86400"})
+
+
 @router.post("/to-pdf")
 async def to_pdf(files: list[UploadFile] = File(...), open_after: bool = Form(default=True)):
     """Convert one or more files to PDF. Several images become one document."""

@@ -10,7 +10,8 @@ import { wordExtensions } from "./word/extensions";
 import { importDocx } from "./word/importDocx";
 import { importDocxRich } from "./word/importDocxRich";
 import { importDocxExact, type EmbeddedFont } from "./word/importDocxExact";
-import { registerFonts } from "./word/wordFonts";
+import { ensureLibraryFont, libraryFontsUsed, registerFonts } from "./word/wordFonts";
+import { api } from "@/lib/api";
 import type { PlacedAnchor } from "./word/layout";
 import { buildDocx, type ResolvedImage } from "./word/exportDocx";
 import { buildDocumentHtml } from "./word/exportHtml";
@@ -28,7 +29,7 @@ import {
   toPoints,
   type PageSetup,
 } from "./word/format";
-import { ColorPanel, Dropdown, LinkPanel, MenuItem, ToolButton, WordIcon } from "./word/controls";
+import { ColorPanel, Dropdown, FontSizeBox, LinkPanel, MenuItem, ToolButton, WordIcon } from "./word/controls";
 import "./word.css";
 
 
@@ -213,6 +214,22 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
   const [anchors, setAnchors] = useState<PlacedAnchor[]>([]);
   const [layoutPages, setLayoutPages] = useState(0);
   const [background, setBackground] = useState<string | null>(null);
+  // Fonts to offer beyond the built-in list: those the document carries, and
+  // the server's font library (Inter, ...), loaded when picked.
+  const [docFamilies, setDocFamilies] = useState<string[]>([]);
+  const [libraryFonts, setLibraryFonts] = useState<{ family: string; styles: string[] }[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .libraryFonts()
+      .then((list) => {
+        if (!cancelled) setLibraryFonts(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const extensions = useMemo(
     () =>
       wordExtensions({
@@ -260,6 +277,7 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
         exactRef.current = exact ?? null;
         pageRef.current = setup ?? A4_PAGE;
         setBackground(exact?.background ?? null);
+        setDocFamilies(Array.from(new Set((exact?.fonts ?? []).map((f) => f.family))));
         setPage(setup ?? A4_PAGE);
         // Exact documents keep every space: a double space with one of them
         // widened is how the export places words where the PDF had them.
@@ -325,11 +343,19 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
 
   const title = docxName(file.filename).replace(/\.docx$/i, "");
 
+  /** Fonts and page colour to keep on save: the document's own, plus library fonts it now uses. */
+  const fontsToKeep = (json: ReturnType<NonNullable<typeof editor>["getJSON"]>) => {
+    const exact = exactRef.current;
+    const extra = libraryFontsUsed(json, exact?.fonts ?? []);
+    if (exact) return { ...exact, fonts: [...exact.fonts, ...extra] };
+    return extra.length ? { fonts: extra, background: null } : null;
+  };
+
   const save = useCallback(async () => {
     if (!editor || busy) return;
     setBusy("Saving");
     try {
-      const { document, skippedImages } = await buildDocx(editor.getJSON(), { title, rasterize, page, exact: exactRef.current });
+      const { document, skippedImages } = await buildDocx(editor.getJSON(), { title, rasterize, page, exact: fontsToKeep(editor.getJSON()) });
       download(await Packer.toBlob(document), docxName(file.filename));
       setDirty(false);
       notify(
@@ -358,7 +384,7 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
       if (exactRef.current && onOpenPdfFile) {
         // Exact layout: the server draws the Word document itself, with its
         // fonts and line positions, instead of laying out HTML.
-        const { document } = await buildDocx(editor.getJSON(), { title, rasterize, page, exact: exactRef.current });
+        const { document } = await buildDocx(editor.getJSON(), { title, rasterize, page, exact: fontsToKeep(editor.getJSON()) });
         const blob = await Packer.toBlob(document);
         await onOpenPdfFile(new File([blob], docxName(file.filename)), `${title}.pdf`);
         return;
@@ -412,6 +438,20 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
   };
 
   const fontLabel = s?.font ? primaryFont(s.font) : s && s.block !== "p" ? "Calibri Light" : FONTS[0].label;
+  // Built-in fonts, the document's own, and the library's; each once.
+  const fontChoices = [...FONTS, ...[...docFamilies, ...libraryFonts.map((f) => f.family)].map((label) => ({ label, css: fontStack(label) }))]
+    .filter((f, i, all) => all.findIndex((g) => g.label.toLowerCase() === f.label.toLowerCase()) === i);
+  const pickFont = async (label: string) => {
+    const lib = libraryFonts.find((f) => f.family.toLowerCase() === label.toLowerCase());
+    if (lib) {
+      try {
+        await ensureLibraryFont(lib.family, lib.styles);
+      } catch {
+        notify("error", `Could not load ${lib.family}; the text shows in a similar font.`);
+      }
+    }
+    chain().setFontFamily(fontStack(label)).run();
+  };
   const sizePt = toPoints(s?.size) ?? STYLE_SIZE[s?.block ?? "p"];
   const blockOptions = s && !BLOCK_STYLES.some((b) => b.value === s.block)
     ? [...BLOCK_STYLES, { value: s.block, label: `Heading ${s.block.slice(1)}` }]
@@ -476,29 +516,25 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
           title="Font"
           disabled={!ready}
           value={fontLabel}
-          onChange={(e) => chain().setFontFamily(fontStack(e.target.value)).run()}
+          onChange={(e) => void pickFont(e.target.value)}
         >
-          {!FONTS.some((f) => f.label === fontLabel) && <option value={fontLabel}>{fontLabel}</option>}
-          {FONTS.map((f) => (
+          {!fontChoices.some((f) => f.label === fontLabel) && <option value={fontLabel}>{fontLabel}</option>}
+          {fontChoices.map((f) => (
             <option key={f.label} value={f.label} style={{ fontFamily: f.css }}>
               {f.label}
             </option>
           ))}
         </select>
-        <select
-          className="field ml-1 w-16"
-          title="Font size"
+        <FontSizeBox
+          value={sizePt}
+          sizes={FONT_SIZES}
           disabled={!ready}
-          value={String(sizePt)}
-          onChange={(e) => chain().setFontSize(`${e.target.value}pt`).run()}
-        >
-          {!FONT_SIZES.includes(sizePt) && <option value={String(sizePt)}>{sizePt}</option>}
-          {FONT_SIZES.map((n) => (
-            <option key={n} value={String(n)}>
-              {n}
-            </option>
-          ))}
-        </select>
+          onApply={(pt, focusDocument) => {
+            // Focus now, not a frame later, so typing straight after Enter lands in the text.
+            if (focusDocument) editor!.view.focus();
+            editor!.chain().setFontSize(`${pt}pt`).run();
+          }}
+        />
         <span className="divider" />
 
         <ToolButton title="Bold (Ctrl+B)" active={s?.bold} disabled={!ready} onClick={() => chain().toggleBold().run()}>

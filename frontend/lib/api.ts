@@ -135,6 +135,10 @@ export const api = {
     downloadFrom(`/api/documents/${id}/download`, name),
 
   fonts: (id: string) => request<FontFamily[]>(`/api/documents/${id}/fonts`),
+  /** The server's font library (Inter and others installed for the editor). */
+  libraryFonts: () => request<{ family: string; styles: string[] }[]>("/api/convert/fonts"),
+  libraryFontUrl: (family: string, style: string) =>
+    `${BASE}/api/convert/fonts/${encodeURIComponent(family)}/${encodeURIComponent(style)}`,
   fontFileUrl: (id: string, fontId: string) =>
     `${BASE}/api/documents/${id}/fonts/${encodeURIComponent(fontId)}/file`,
   security: (id: string) => request<any>(`/api/documents/${id}/security`),

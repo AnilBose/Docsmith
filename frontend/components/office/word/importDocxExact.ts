@@ -12,7 +12,10 @@ import type { PageSetup } from "./format";
  * approximation; this reads those properties straight from the XML, so the
  * page in the editor matches the PDF the document came from.
  *
- * Returns ``null`` for documents using anything else (tables, numbering,
+ * Bullets written as Word numbering (one bullet level) come in as the dot and
+ * a tab, in the level's font, like the typed bullets the editor continues.
+ *
+ * Returns ``null`` for documents using anything else (tables, numbered lists,
  * styles, sections), which keep the general importer.
  */
 
@@ -166,7 +169,6 @@ function paraLayout(ppr: Element | null, base: WordLayout & { align: string; exa
           }))
           .sort((a, b) => a.pos - b.pos);
         break;
-      case "numPr":
       case "framePr":
       case "sectPr":
       case "pStyle":
@@ -186,7 +188,50 @@ class Reader {
     before: 0, after: 0, line: 0, left: 0, right: 0, first: 0, tabs: [], pageBreak: false, align: "left", exact: false,
   };
 
+  /** numId -> ilvl -> w:lvl */
+  numbering = new Map<string, Map<string, Element>>();
+
   constructor(private files: ZipEntries, private parser = new DOMParser()) {}
+
+  readNumbering() {
+    const doc = this.xml("word/numbering.xml");
+    if (!doc) return;
+    const abstract = new Map<string, Map<string, Element>>();
+    for (const a of Array.from(doc.getElementsByTagNameNS(W, "abstractNum"))) {
+      const levels = new Map<string, Element>();
+      kids(a).filter((l) => l.localName === "lvl").forEach((l) => levels.set(attr(l, "ilvl") ?? "0", l));
+      abstract.set(attr(a, "abstractNumId") ?? "", levels);
+    }
+    for (const num of Array.from(doc.getElementsByTagNameNS(W, "num"))) {
+      const levels = new Map(abstract.get(attr(child(num, "abstractNumId"), "val") ?? "") ?? []);
+      for (const o of kids(num).filter((c) => c.localName === "lvlOverride")) {
+        const l = child(o, "lvl");
+        if (l) levels.set(attr(o, "ilvl") ?? "0", l);
+      }
+      this.numbering.set(attr(num, "numId") ?? "", levels);
+    }
+  }
+
+  /** The bullet level a paragraph is in, or null when it is not in a list. */
+  bulletLevel(ppr: Element | null): Element | null {
+    const numPr = child(ppr, "numPr");
+    const id = attr(child(numPr, "numId"), "val");
+    if (!numPr || id === null || id === "0") return null;
+    const level = this.numbering.get(id)?.get(attr(child(numPr, "ilvl"), "val") ?? "0");
+    if (!level || attr(child(level, "numFmt"), "val") !== "bullet") throw new Unsupported("numbered list");
+    return level;
+  }
+
+  /** The dot and what follows it, as editor HTML. */
+  bullet(level: Element, ppr: Element | null): string {
+    const s = runStyle(child(level, "rPr"), runStyle(child(ppr, "rPr"), this.defaultsRun));
+    const text = attr(child(level, "lvlText"), "val") ?? "";
+    const suffix = attr(child(level, "suff"), "val") ?? "tab";
+    return (
+      (text ? styled(text, s, null) : "") +
+      (suffix === "tab" ? `<span data-word-tab=""></span>` : suffix === "space" ? styled(" ", s, null) : "")
+    );
+  }
 
   xml(name: string): Document | null {
     const data = this.files.get(name);
@@ -380,13 +425,16 @@ export async function importDocxExact(bytes: ArrayBuffer): Promise<ExactImport |
   reader.rels = reader.relations("word/_rels/document.xml.rels");
   try {
     reader.defaults();
+    reader.readNumbering();
     let exact = 0;
     let html = "";
     for (const el of kids(body)) {
       if (!BODY_OK.has(el.localName)) throw new Unsupported(el.localName);
       if (el.localName !== "p") continue;
       for (const c of kids(el)) if (!PARA_OK.has(c.localName)) throw new Unsupported(c.localName);
-      const p = paraLayout(child(el, "pPr"), reader.defaultsPara);
+      const ppr = child(el, "pPr");
+      const level = reader.bulletLevel(ppr);
+      const p = paraLayout(ppr, level ? paraLayout(child(level, "pPr"), reader.defaultsPara) : reader.defaultsPara);
       if (p.exact) exact += 1;
       const layout: WordLayout = {
         before: p.before, after: p.after, line: p.line, left: p.left, right: p.right, first: p.first,
@@ -395,7 +443,7 @@ export async function importDocxExact(bytes: ArrayBuffer): Promise<ExactImport |
         ...(p.keepLines ? { keepLines: true } : {}),
       };
       const align = p.align !== "left" ? ` style="text-align: ${p.align}"` : "";
-      html += `<p data-word-layout="${esc(JSON.stringify(layout))}"${align}>${reader.inline(el, null)}</p>`;
+      html += `<p data-word-layout="${esc(JSON.stringify(layout))}"${align}>${level ? reader.bullet(level, ppr) : ""}${reader.inline(el, null)}</p>`;
     }
     if (!exact) return null;
 

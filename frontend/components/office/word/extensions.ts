@@ -6,7 +6,7 @@ import Highlight from "@tiptap/extension-highlight";
 import { TableKit } from "@tiptap/extension-table";
 import Image from "@tiptap/extension-image";
 import { BLOCK_PROPS, CELL_PROPS, displayBlockCss, sanitizeCss, styleFromElement } from "./format";
-import { WordAnchorNode, WordLayoutAttributes, WordPages, WordTab, type WordPagesOptions } from "./layout";
+import { WordAnchorNode, WordBullets, WordLayoutAttributes, WordPages, WordPaste, WordTab, type WordPagesOptions } from "./layout";
 
 /**
  * Word's "Title" style. TipTap has no title node, so a title is an h1 carrying
@@ -129,5 +129,8 @@ export function wordExtensions(pages?: WordPagesOptions): AnyExtension[] {
     WordTab,
     WordAnchorNode,
     WordPages.configure(pages ?? {}),
+    // Pasted text takes the font and size where it lands, as in Word.
+    WordPaste,
+    WordBullets,
   ];
 }

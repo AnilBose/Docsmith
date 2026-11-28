@@ -259,8 +259,13 @@ interface Ctx {
 
 const ROOT: Ctx = { depth: -1, orderedInstance: null, indent: 0, quote: false, cell: false, header: false };
 
+/** A typed bullet the exact layout keeps: the dot alone, then a tab (see layout.ts). */
+const BULLET_MARK = /^[•·▪◦–—\-*]$/;
+
 class Walker {
   skippedImages = 0;
+  /** Word bullet lists for the exact layout's typed bullets, one per look of the dot. */
+  wordBullets = new Map<string, { reference: string; levels: ILevelsOptions[] }>();
   private instances = 0;
 
   private contentTw: number;
@@ -329,8 +334,33 @@ class Walker {
     const layout = node.attrs?.wordLayout as WordLayout | null | undefined;
     if (layout) Object.assign(opts, exactParagraph(layout));
     const base: RunOpts = ctx.header ? { bold: true } : {};
-    opts.children = this.inlines(node.content ?? [], base);
+    let content = node.content ?? [];
+    const [dot, tab] = content;
+    if (layout && !opts.numbering && dot?.type === "text" && BULLET_MARK.test(dot.text ?? "") && tab?.type === "wordTab") {
+      // Saved as a real Word bullet in the same font and place, so Enter in
+      // Word starts the next item with the same dot.
+      opts.numbering = { reference: this.wordBullet(dot.text ?? "", { ...base, ...runOptions(dot.marks) }), level: 0, custom: true };
+      content = content.slice(2);
+    }
+    opts.children = this.inlines(content, base);
     return new Paragraph(opts as IParagraphOptions);
+  }
+
+  private wordBullet(text: string, run: RunOpts): string {
+    const look = {
+      font: run.font, size: run.size, scale: run.scale, color: run.color, bold: run.bold, italics: run.italics,
+      characterSpacing: run.characterSpacing,
+    };
+    const key = JSON.stringify([text, look]);
+    let entry = this.wordBullets.get(key);
+    if (!entry) {
+      entry = {
+        reference: `word-bullet-${this.wordBullets.size + 1}`,
+        levels: [{ level: 0, format: LevelFormat.BULLET, text, alignment: AlignmentType.LEFT, style: { run: look } }],
+      };
+      this.wordBullets.set(key, entry);
+    }
+    return entry.reference;
   }
 
   private list(node: JSONContent, ctx: Ctx): Block[] {
@@ -687,6 +717,7 @@ export async function buildDocx(
       config: [
         { reference: "bullets", levels: listLevels(false) },
         { reference: "numbers", levels: listLevels(true) },
+        ...Array.from(walker.wordBullets.values()),
       ],
     },
     sections: [

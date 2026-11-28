@@ -15,6 +15,7 @@ export const FONTS: FontChoice[] = [
   { label: "Calibri", css: "Calibri, Carlito, Arial, sans-serif" },
   { label: "Calibri Light", css: "'Calibri Light', Calibri, Carlito, Arial, sans-serif" },
   { label: "Arial", css: "Arial, 'Liberation Sans', Helvetica, sans-serif" },
+  { label: "Inter", css: "Inter, Arial, sans-serif" },
   { label: "Cambria", css: "Cambria, Caladea, Georgia, serif" },
   { label: "Times New Roman", css: "'Times New Roman', 'Liberation Serif', Times, serif" },
   { label: "Georgia", css: "Georgia, 'Times New Roman', serif" },

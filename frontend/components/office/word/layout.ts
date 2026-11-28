@@ -1,5 +1,5 @@
 import { Extension, Node, mergeAttributes } from "@tiptap/core";
-import type { Node as PMNode } from "@tiptap/pm/model";
+import { Fragment, Slice, type Mark, type Node as PMNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey, type EditorState } from "@tiptap/pm/state";
 import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 import { PT_TO_PX, type PageSetup } from "./format";
@@ -145,6 +145,155 @@ export const WordAnchorNode = Node.create({
       dom.className = "word-anchor";
       dom.contentEditable = "false";
       return { dom, ignoreMutation: () => true };
+    };
+  },
+});
+
+/**
+ * Pasting as Word's "Merge Formatting": pasted text takes the font, size and
+ * colour of the text where it lands, keeping its own bold, italic,
+ * underline and links. Text copied from a web page or another document would
+ * otherwise arrive in its own font, or in the editor's default (Calibri).
+ * Paragraphs pasted into a document with Word layout take the layout of the
+ * paragraph they land in.
+ */
+export const WordPaste = Extension.create({
+  name: "wordPaste",
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        props: {
+          transformPasted: (slice, view) => {
+            const { $from } = view.state.selection;
+            const parent = $from.parent;
+            const styleType = view.state.schema.marks.textStyle;
+            if (!styleType) return slice;
+            // The style at the cursor; in an empty spot, the paragraph's nearest text.
+            let style = (view.state.storedMarks ?? $from.marks()).find((m) => m.type === styleType) ?? null;
+            if (!style) {
+              const near = $from.nodeBefore ?? $from.nodeAfter;
+              style = near?.marks.find((m) => m.type === styleType) ?? null;
+            }
+            if (!style) {
+              parent.descendants((n) => {
+                if (!style && n.isText) style = n.marks.find((m) => m.type === styleType) ?? null;
+                return !style;
+              });
+            }
+            const layout = layoutOf(parent);
+            if (!style && !layout) return slice;
+            const styleMark = style
+              ? styleType.create({ ...(style as { attrs: Record<string, unknown> }).attrs, letterSpacing: null })
+              : null;
+            const paragraph = view.state.schema.nodes.paragraph;
+
+            // In a list item drawn as "•" + tab, new paragraphs start with the same bullet.
+            const marker = bulletOf(parent);
+            const mapFragment = (fragment: Fragment, top = false): Fragment => {
+              const out: PMNode[] = [];
+              fragment.forEach((node, _offset, index) => {
+                if (node.isText) {
+                  // Highlight and other text styles of the source go; emphasis and links stay.
+                  let marks: readonly Mark[] = node.marks.filter((m) => m.type !== styleType && m.type.name !== "highlight");
+                  if (styleMark) marks = styleMark.addToSet(marks);
+                  out.push(node.mark(marks));
+                } else if (layout && (node.type === paragraph || node.type.name === "heading")) {
+                  // The first pasted paragraph joins the one at the cursor; the others are new.
+                  const joins = top && index === 0 && slice.openStart > 0;
+                  let content = mapFragment(node.content);
+                  if (marker && !joins && !(content.firstChild?.text ?? "").startsWith(marker[0].text ?? "")) {
+                    content = Fragment.fromArray(marker).append(content);
+                  }
+                  out.push(
+                    paragraph.create(
+                      { ...node.attrs, wordLayout: { ...layout, pageBreak: false }, textAlign: node.attrs.textAlign ?? parent.attrs.textAlign },
+                      content,
+                    ),
+                  );
+                } else {
+                  out.push(node.copy(mapFragment(node.content)));
+                }
+              });
+              return Fragment.fromArray(out);
+            };
+            return new Slice(mapFragment(slice.content, true), slice.openStart, slice.openEnd);
+          },
+        },
+      }),
+    ];
+  },
+});
+
+const BULLET = /^[•·▪◦–—\-*]$/;
+
+/** A paragraph's bullet drawn as text: its glyph and the tab after it. */
+function bulletOf(paragraph: PMNode): PMNode[] | null {
+  const first = paragraph.firstChild;
+  const second = paragraph.childCount > 1 ? paragraph.child(1) : null;
+  if (!first?.isText || !second || second.type.name !== "wordTab") return null;
+  const glyph = (first.text ?? "").trim();
+  if (!BULLET.test(glyph)) return null;
+  return [first, second];
+}
+
+/** The text style of the paragraph's text nearest ``offset`` (after it first). */
+function nearestStyle(paragraph: PMNode, offset: number): Mark | null {
+  let best: { distance: number; mark: Mark } | null = null;
+  paragraph.forEach((child, at) => {
+    const mark = child.isText ? child.marks.find((m) => m.type.name === "textStyle") : undefined;
+    if (!mark) return;
+    const distance = at >= offset ? at - offset : offset - (at + child.nodeSize) + 0.5;
+    if (!best || distance < best.distance) best = { distance, mark };
+  });
+  return (best as { distance: number; mark: Mark } | null)?.mark ?? null;
+}
+
+/**
+ * Enter in a list item drawn as "•" + tab starts the next item with the same
+ * bullet; and typing where no font is set (after a tab, in a new item) uses
+ * the paragraph's own font and size instead of the editor's default.
+ */
+export const WordBullets = Extension.create({
+  name: "wordBullets",
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        props: {
+          handleTextInput: (view, from, to, text) => {
+            const $from = view.state.doc.resolve(from);
+            const parent = $from.parent;
+            if (!layoutOf(parent)) return false;
+            const marks = view.state.storedMarks ?? $from.marks();
+            if (marks.some((m) => m.type.name === "textStyle")) return false;
+            const style = nearestStyle(parent, $from.parentOffset);
+            if (!style) return false;
+            const tr = view.state.tr.insertText(text, from, to);
+            tr.addMark(from, from + text.length, style);
+            view.dispatch(tr);
+            return true;
+          },
+        },
+      }),
+    ];
+  },
+  addKeyboardShortcuts() {
+    return {
+      Enter: ({ editor }) => {
+        const { $from, empty } = editor.state.selection;
+        const parent = $from.parent;
+        if (!empty || !layoutOf(parent)) return false;
+        const marker = bulletOf(parent);
+        if (!marker) return false;
+        // Enter on an item holding only its bullet ends the list, as in Word.
+        if (parent.content.size === marker.reduce((n, m) => n + m.nodeSize, 0)) {
+          return editor.commands.deleteRange({ from: $from.start(), to: $from.end() });
+        }
+        return editor
+          .chain()
+          .splitBlock({ keepMarks: true })
+          .insertContent(marker.map((m) => m.toJSON()))
+          .run();
+      },
     };
   },
 });

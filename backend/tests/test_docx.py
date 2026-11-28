@@ -156,7 +156,19 @@ def main() -> int:
     check("page colour kept", '<w:background w:color="FFFCF4"' in xml or '<w:background w:color="FFFCF3"' in xml,
           re.search(r"<w:background[^>]*>", xml).group(0) if "<w:background" in xml else "none")
     check("each PDF page starts a new Word page", xml.count("<w:pageBreakBefore/>") == 1)
-    check("bullets are hanging indents with their glyph", xml.count('w:hanging=') >= 4 and text.count("\u2022") == 4)
+    numbering = package.read("word/numbering.xml").decode("utf-8") if "word/numbering.xml" in package.namelist() else ""
+    bullet_level = re.search(r'<w:lvl w:ilvl="0">(?:(?!</w:lvl>).)*?<w:lvlText w:val="\u2022"/>(?:(?!</w:lvl>).)*</w:lvl>',
+                             numbering, re.S)
+    check("bullets are real Word bullets (Enter in Word continues the list)",
+          xml.count("<w:numPr>") == 4 and xml.count('w:hanging=') >= 4 and "\u2022" not in text
+          and bullet_level is not None and '<w:numFmt w:val="bullet"/>' in bullet_level.group(0))
+    check("the bullet keeps the PDF's font and size", bullet_level is not None
+          and 'w:ascii="Arial"' in bullet_level.group(0) and "<w:sz " in bullet_level.group(0))
+    bulleted = next((p for p in paragraphs if "<w:numPr>" in p), "")
+    stop = re.search(r'<w:tab w:val="left" w:pos="(\d+)"', bulleted)
+    left = re.search(r'w:left="(\d+)"', bulleted)
+    check("the text after the dot starts at the PDF's indent", stop is not None and left is not None
+          and stop.group(1) == left.group(1))
     role = next(p for p in paragraphs if "STACK DEVELOPER" in p)
     check("dates sit on a right tab on the role's line", 'w:val="right"' in role and "Present" in role and "<w:tab/>" in role)
     check("link kept", "<w:hyperlink" in xml and "https://github.com/example" in
@@ -212,6 +224,10 @@ def main() -> int:
         check("the fonts are the document's own", {"Arial", "Arial,Bold"} <= {
             f[3].split("+")[-1].replace("-BoldMT", ",Bold").replace("MT", "") for p in back for f in p.get_fonts()}
             or any("Arial" in f[3] for p in back for f in p.get_fonts()))
+        dots = lambda doc: [(round(w[0], 1), round(w[3], 1)) for page in doc for w in page.get_text("words") if w[4] == "•"]
+        check("the bullets are drawn where they were", len(dots(back)) == len(dots(original)) == 4 and max(
+            max(abs(p[0] - q[0]), abs(p[1] - q[1])) for p, q in zip(sorted(dots(original)), sorted(dots(back)))) <= 1.0,
+            str((dots(original), dots(back))))
         check("the link comes back", any(l.get("uri") == "https://github.com/example" for p in back for l in p.get_links()))
         check("the page colour comes back", any(d.get("fill") and fitz.Rect(d["rect"]).get_area() > 0.9 * back[0].rect.get_area()
                                                 for d in back[0].get_drawings()))
@@ -281,6 +297,33 @@ def main() -> int:
     session = store.open(build_pdf(), "doc.pdf")
     xml = zipfile.ZipFile(io.BytesIO(docx_writer.to_docx(session))).read("word/document.xml").decode("utf-8")
     check("a page that ended early keeps a hard page break", "<w:pageBreakBefore/>" in xml)
+
+    print("\n[7] The font library the Word view offers (Inter on the server)")
+    import shutil
+    import tempfile
+
+    folder = tempfile.mkdtemp(prefix="fontlib-")
+    try:
+        shutil.copy(REGULAR, os.path.join(folder, "lib-regular.ttf"))
+        shutil.copy(BOLD, os.path.join(folder, "lib-bold.ttf"))
+        old = os.environ.get("PDFE_FONT_DIRS")
+        os.environ["PDFE_FONT_DIRS"] = folder
+        docx_writer._LIBRARY = None
+        families = docx_writer.library_families()
+        arial = next((f for f in families if f["family"] == "Arial"), None)
+        check("the library lists its families with their styles", arial is not None and {"regular", "bold"} <= set(arial["styles"]),
+              str(families))
+        data = docx_writer.library_font("Arial", "bold")
+        check("a style is served as TrueType", bool(data) and TTFont(io.BytesIO(data))["name"].getDebugName(2) == "Bold")
+        check("only library names are served", docx_writer.library_font("../../etc/passwd", "regular") is None
+              and docx_writer.library_font("Arial", "heavy") is None)
+    finally:
+        if old is None:
+            os.environ.pop("PDFE_FONT_DIRS", None)
+        else:
+            os.environ["PDFE_FONT_DIRS"] = old
+        docx_writer._LIBRARY = None
+        shutil.rmtree(folder, ignore_errors=True)
 
     print("\n" + "=" * 62)
     print("PASSED {0}   FAILED {1}".format(len(PASSES), len(FAILURES)))
