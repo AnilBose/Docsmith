@@ -3,6 +3,7 @@ import {
   BorderStyle,
   Document,
   ExternalHyperlink,
+  HorizontalPositionRelativeFrom,
   HeadingLevel,
   HighlightColor,
   ImageRun,
@@ -14,8 +15,11 @@ import {
   Table,
   TableCell,
   TableRow,
+  TabStopType,
   TextRun,
+  TextWrappingType,
   VerticalAlignTable,
+  VerticalPositionRelativeFrom,
   WidthType,
   type IBorderOptions,
   type ILevelsOptions,
@@ -37,6 +41,7 @@ import {
   toPoints,
   type PageSetup,
 } from "./format";
+import type { EmbeddedFont, WordAnchor, WordLayout } from "./importDocxExact";
 
 type Mutable<T> = { -readonly [K in keyof T]?: T[K] };
 type RunOpts = Mutable<IRunOptions>;
@@ -263,6 +268,7 @@ class Walker {
 
   constructor(
     private images: Map<string, ResolvedImage | null>,
+    private anchorImages: Map<string, ResolvedImage | null>,
     page: PageSetup,
   ) {
     this.contentTw = tw(page.widthPt - page.marginLeftPt - page.marginRightPt);
@@ -320,6 +326,8 @@ class Walker {
     if (direct.indent && !opts.numbering) opts.indent = { ...opts.indent, ...direct.indent };
     if (direct.border) opts.border = direct.border;
     if (direct.shading) opts.shading = direct.shading;
+    const layout = node.attrs?.wordLayout as WordLayout | null | undefined;
+    if (layout) Object.assign(opts, exactParagraph(layout));
     const base: RunOpts = ctx.header ? { bold: true } : {};
     opts.children = this.inlines(node.content ?? [], base);
     return new Paragraph(opts as IParagraphOptions);
@@ -457,6 +465,10 @@ class Walker {
         });
       } else if (node.type === "hardBreak") {
         child = new TextRun({ ...base, break: 1 });
+      } else if (node.type === "wordTab") {
+        child = new TextRun({ ...base, children: [new Tab()] });
+      } else if (node.type === "wordAnchor") {
+        child = this.anchor(node.attrs?.data as WordAnchor | null);
       } else if (node.type === "image") {
         child = this.image(node);
       }
@@ -474,6 +486,27 @@ class Walker {
     }
     flush();
     return out;
+  }
+
+  /** A rule, box or picture placed on the page, behind the text. */
+  private anchor(data: WordAnchor | null): ImageRun | null {
+    if (!data) return null;
+    const img = this.anchorImages.get(anchorKey(data));
+    if (!img) return null;
+    const emu = (pt: number) => Math.round(pt * 12700);
+    const rel = { page: "PAGE", margin: "MARGIN", column: "COLUMN", paragraph: "PARAGRAPH" } as const;
+    return new ImageRun({
+      type: img.type,
+      data: img.data,
+      transformation: { width: data.w * (96 / 72), height: data.h * (96 / 72) },
+      floating: {
+        horizontalPosition: { relative: HorizontalPositionRelativeFrom[rel[data.relX] as "PAGE"], offset: emu(data.x) },
+        verticalPosition: { relative: VerticalPositionRelativeFrom[rel[data.relY] as "PAGE"], offset: emu(data.y) },
+        behindDocument: data.behind,
+        allowOverlap: true,
+        wrap: { type: TextWrappingType.NONE },
+      },
+    });
   }
 
   private image(node: JSONContent): ImageRun | null {
@@ -558,7 +591,14 @@ function runOptions(marks: JSONContent["marks"] = []): RunOpts {
         if (color) o.color = color;
         if (typeof a.fontFamily === "string" && a.fontFamily) o.font = primaryFont(a.fontFamily);
         const pt = toPoints(a.fontSize);
-        if (pt) o.size = Math.round(pt * 2);
+        if (pt) {
+          // Word stores half points; a horizontal scale makes up the rest.
+          const [half, scale] = wordSize(pt);
+          o.size = half;
+          if (scale !== 100) o.scale = scale;
+        }
+        const spacing = toPoints(a.letterSpacing);
+        if (spacing) o.characterSpacing = Math.round(spacing * 20);
         break;
       }
       case "highlight": {
@@ -584,7 +624,13 @@ function runOptions(marks: JSONContent["marks"] = []): RunOpts {
  */
 export async function buildDocx(
   doc: JSONContent,
-  opts: { title?: string; rasterize?: Rasterize; page?: PageSetup | null } = {},
+  opts: {
+    title?: string;
+    rasterize?: Rasterize;
+    page?: PageSetup | null;
+    /** Fonts and page colour of a document with exact layout, kept on save. */
+    exact?: { fonts: EmbeddedFont[]; background: string | null } | null;
+  } = {},
 ): Promise<ExportResult> {
   const images = new Map<string, ResolvedImage | null>();
   await Promise.all(
@@ -594,7 +640,13 @@ export async function buildDocx(
   );
 
   const page = opts.page ?? A4_PAGE;
-  const walker = new Walker(images, page);
+  const anchorImages = new Map<string, ResolvedImage | null>();
+  await Promise.all(
+    collectAnchors(doc, []).map(async (a) => {
+      anchorImages.set(anchorKey(a), a.fill ? solidPng(a.fill) : a.src ? await resolveImage(a.src, opts.rasterize) : null);
+    }),
+  );
+  const walker = new Walker(images, anchorImages, page);
   const children = walker.blocks(doc.content, ROOT);
   const heading = (size: number, color: string, before: number) => ({
     run: { font: "Calibri Light", size, color },
@@ -602,6 +654,7 @@ export async function buildDocx(
   });
 
   const document = new Document({
+    ...exactDocument(opts.exact),
     title: opts.title,
     creator: "Docsmith",
     styles: {
@@ -655,4 +708,89 @@ export async function buildDocx(
   });
 
   return { document, skippedImages: walker.skippedImages };
+}
+
+
+// --------------------------------------------------------------------------- //
+// Exact layout (documents from the PDF -> Word export)
+// --------------------------------------------------------------------------- //
+
+/** Half points and horizontal scale (%) that come closest to a size. */
+export function wordSize(size: number): [number, number] {
+  let best: [number, number] = [Math.max(2, Math.round(size * 2)), 100];
+  let error = Math.abs(best[0] / 2 - size);
+  for (const half of [Math.floor(size * 2), Math.floor(size * 2) + 1]) {
+    if (half < 2) continue;
+    const scale = Math.round((100 * size) / (half / 2));
+    const e = Math.abs(((half / 2) * scale) / 100 - size);
+    if (scale !== 100 && e < error - 1e-9) {
+      best = [half, scale];
+      error = e;
+    }
+  }
+  return best;
+}
+
+const TAB_KIND = { left: TabStopType.LEFT, right: TabStopType.RIGHT, center: TabStopType.CENTER } as const;
+
+/** A paragraph's Word layout as paragraph options. */
+function exactParagraph(l: WordLayout): Mutable<IParagraphOptions> {
+  const o: Mutable<IParagraphOptions> = {
+    spacing: { before: tw(l.before), after: tw(l.after), ...(l.line > 0 ? { line: tw(l.line), lineRule: LineRuleType.EXACT } : {}) },
+    indent: {
+      left: tw(l.left),
+      right: tw(l.right),
+      ...(l.first < 0 ? { hanging: tw(-l.first) } : l.first > 0 ? { firstLine: tw(l.first) } : {}),
+    },
+    widowControl: false,
+  };
+  if (l.tabs.length) o.tabStops = l.tabs.map((t) => ({ type: TAB_KIND[t.kind], position: tw(t.pos) }));
+  if (l.pageBreak) o.pageBreakBefore = true;
+  return o;
+}
+
+function anchorKey(a: WordAnchor): string {
+  return a.fill ? `fill:${a.fill}` : `src:${a.src?.length}:${a.src?.slice(-64)}`;
+}
+
+function collectAnchors(node: JSONContent, into: WordAnchor[]): WordAnchor[] {
+  if (node.type === "wordAnchor" && node.attrs?.data) into.push(node.attrs.data as WordAnchor);
+  node.content?.forEach((child) => collectAnchors(child, into));
+  return into;
+}
+
+/** A 1x1 PNG of a colour, stretched to fill a rule or box. */
+function solidPng(hex: string): ResolvedImage | null {
+  if (typeof document === "undefined") return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.fillStyle = `#${hex}`;
+  ctx.fillRect(0, 0, 1, 1);
+  const bin = atob(canvas.toDataURL("image/png").split(",")[1]);
+  const data = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) data[i] = bin.charCodeAt(i);
+  return { type: "png", data, width: 1, height: 1 };
+}
+
+/** Page colour and embedded fonts, as Document options. */
+function exactDocument(exact: { fonts: EmbeddedFont[]; background: string | null } | null | undefined) {
+  if (!exact) return {};
+  const families = new Map<string, { name: string; data?: Uint8Array; bold?: Uint8Array; italic?: Uint8Array; boldItalic?: Uint8Array }>();
+  for (const f of exact.fonts) {
+    const entry = families.get(f.family) ?? { name: f.family };
+    if (f.bold && f.italic) entry.boldItalic = f.data;
+    else if (f.bold) entry.bold = f.data;
+    else if (f.italic) entry.italic = f.data;
+    else entry.data = f.data;
+    families.set(f.family, entry);
+  }
+  const fonts = Array.from(families.values())
+    .filter((f) => f.data || f.bold || f.italic || f.boldItalic)
+    .map((f) => ({ ...f, data: (f.data ?? f.bold ?? f.italic ?? f.boldItalic) as unknown as Buffer }));
+  return {
+    ...(exact.background ? { background: { color: exact.background } } : {}),
+    ...(fonts.length ? { fonts: fonts as never } : {}),
+  };
 }

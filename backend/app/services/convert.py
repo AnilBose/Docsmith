@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import os
 import re
 import shutil
@@ -23,6 +24,8 @@ import fitz
 
 from app.config import settings
 from app.core.session import DocumentError, DocumentSession
+
+log = logging.getLogger("docsmith")
 
 SOFFICE_TIMEOUT = int(os.getenv("PDFE_SOFFICE_TIMEOUT", "180"))
 
@@ -43,6 +46,18 @@ def to_pdf(data: bytes, filename: str) -> bytes:
     suffix = Path(filename).suffix.lower()
     if suffix == ".pdf":
         return data
+    if suffix == ".docx":
+        # Documents laid out like the Word export (and the same documents
+        # after editing) are drawn here, exactly; others need LibreOffice.
+        from app.services import docx_render
+
+        try:
+            drawn = docx_render.to_pdf(data)
+        except Exception:
+            log.exception("Drawing the Word document failed; trying LibreOffice")
+            drawn = None
+        if drawn is not None:
+            return drawn
     if suffix in OFFICE_INPUTS:
         return office_to_pdf(data, suffix)
     if suffix in IMAGE_INPUTS:
@@ -380,7 +395,26 @@ def _patch_pdf2docx() -> None:
     TextSpan.rgb_component = rgb_component
 
 
-def to_docx(session: DocumentSession, pages: Sequence[int] | None = None) -> bytes:
+def to_docx(session: DocumentSession, pages: Sequence[int] | None = None, notes: list[str] | None = None) -> bytes:
+    """PDF -> Word.
+
+    Text documents go through the editor's own page model (docx_writer), which
+    keeps the fonts, line positions, bullets and page colour; layouts it does
+    not model fall back to pdf2docx, which rebuilds paragraphs and tables.
+    """
+    from app.services import docx_writer
+
+    try:
+        faithful = docx_writer.to_docx(session, list(pages) if pages is not None else None, notes)
+    except Exception:
+        log.exception("Faithful Word export failed; using pdf2docx")
+        faithful = None
+    if faithful is not None:
+        return faithful
+    return _to_docx_pdf2docx(session, pages)
+
+
+def _to_docx_pdf2docx(session: DocumentSession, pages: Sequence[int] | None = None) -> bytes:
     """PDF -> Word using pdf2docx, which rebuilds paragraphs, styles and tables."""
     try:
         from pdf2docx import Converter
@@ -542,7 +576,8 @@ EXPORTERS = {
 }
 
 
-def export(session: DocumentSession, fmt: str, *, pages: Sequence[int] | None = None, dpi: int = 200):
+def export(session: DocumentSession, fmt: str, *, pages: Sequence[int] | None = None, dpi: int = 200,
+           notes: list[str] | None = None):
     fmt = fmt.lower()
     stem = Path(session.filename).stem
 
@@ -557,7 +592,7 @@ def export(session: DocumentSession, fmt: str, *, pages: Sequence[int] | None = 
         "txt": lambda: to_text(session, pages),
         "html": lambda: to_html(session, pages),
         "csv": lambda: to_csv(session, pages),
-        "docx": lambda: to_docx(session, pages),
+        "docx": lambda: to_docx(session, pages, notes),
         "xlsx": lambda: to_xlsx(session, pages),
         "pptx": lambda: to_pptx(session, dpi=dpi, pages=pages),
     }

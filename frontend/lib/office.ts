@@ -29,6 +29,8 @@ export interface OfficeViewProps {
   active: boolean;
   /** Convert to PDF: the server lays out ``html`` and opens it in the PDF editor. */
   onOpenPdf: (html: string, filename: string) => Promise<void>;
+  /** Convert to PDF from a Word file: the server draws it (exact layout). */
+  onOpenPdfFile?: (file: File, filename: string) => Promise<void>;
   notify: (kind: "success" | "error" | "info", message: string) => void;
 }
 

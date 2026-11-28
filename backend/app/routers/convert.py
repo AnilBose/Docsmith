@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 from urllib.parse import quote
 
@@ -120,14 +121,15 @@ def export(
     if pages:
         selection = _guard(lambda: pagesvc.parse_page_spec(pages, session.doc.page_count))
 
+    notes: list[str] = []
     data, filename, mime = _guard(
-        lambda: convsvc.export(session, format, pages=selection, dpi=dpi)
+        lambda: convsvc.export(session, format, pages=selection, dpi=dpi, notes=notes)
     )
-    return StreamingResponse(
-        io.BytesIO(data),
-        media_type=mime,
-        headers={
-            "Content-Disposition": "attachment; filename*=UTF-8''{0}".format(quote(filename)),
-            "Content-Length": str(len(data)),
-        },
-    )
+    headers = {
+        "Content-Disposition": "attachment; filename*=UTF-8''{0}".format(quote(filename)),
+        "Content-Length": str(len(data)),
+    }
+    if notes:
+        # What the person should know about the result (a partly embedded font).
+        headers["X-Export-Notes"] = quote(json.dumps(notes))
+    return StreamingResponse(io.BytesIO(data), media_type=mime, headers=headers)

@@ -306,3 +306,40 @@
 .word-view .ProseMirror img.ProseMirror-selectednode {
   outline: 1.5px solid #1473e6;
 }
+
+/* Exact Word layout (word/layout.ts): tabs take the width the layout pass
+   gives them; anchors are drawn by the page, not in the text. */
+.word-view .ProseMirror .word-tab {
+  display: inline-block;
+  height: 1px;
+  white-space: pre;
+}
+.word-view .ProseMirror .word-anchor {
+  display: none;
+}
+.word-view .ProseMirror .word-page-gap {
+  pointer-events: none;
+}
+/* An exact line is exactly its paragraph's line height: text in other
+   fonts and sizes must not stretch it, as CSS would by aligning each font's
+   own leading. Word does not stretch exact lines either. */
+.word-view .ProseMirror p[data-word-layout] * {
+  line-height: 0;
+}
+/* Word sets the text without kerning or ligatures; the export already put
+   the PDF's kerning into the spaces. */
+.word-view .ProseMirror p[data-word-layout] {
+  font-kerning: none;
+  font-variant-ligatures: none;
+  font-feature-settings: "kern" 0, "liga" 0, "calt" 0;
+}
+/* Page positions are measured from the top of the editor: the first
+   paragraph's space above must stay inside it, not collapse through it. */
+.word-view .ProseMirror {
+  display: flow-root;
+}
+/* Where a paragraph continues on the next page (word/layout.ts). */
+.word-view .ProseMirror .word-line-gap {
+  display: block;
+  pointer-events: none;
+}

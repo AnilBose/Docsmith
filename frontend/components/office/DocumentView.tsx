@@ -9,6 +9,9 @@ import { Icon } from "@/components/Icons";
 import { wordExtensions } from "./word/extensions";
 import { importDocx } from "./word/importDocx";
 import { importDocxRich } from "./word/importDocxRich";
+import { importDocxExact, type EmbeddedFont } from "./word/importDocxExact";
+import { registerFonts } from "./word/wordFonts";
+import type { PlacedAnchor } from "./word/layout";
 import { buildDocx, type ResolvedImage } from "./word/exportDocx";
 import { buildDocumentHtml } from "./word/exportHtml";
 import {
@@ -43,7 +46,26 @@ const BLOCK_STYLES: { value: BlockStyle; label: string }[] = [
  * docx-preview gives the look Word shows; mammoth is the fallback for files
  * it cannot render, at the cost of most formatting.
  */
-async function openDocx(bytes: ArrayBuffer): Promise<{ html: string; page: PageSetup | null; warnings: string[] }> {
+interface Opened {
+  html: string;
+  page: PageSetup | null;
+  warnings: string[];
+  /** Set for documents with exact layout (the PDF -> Word export). */
+  exact?: { fonts: EmbeddedFont[]; background: string | null };
+}
+
+async function openDocx(bytes: ArrayBuffer): Promise<Opened> {
+  // Documents laid out exactly keep that layout; everything else goes
+  // through docx-preview.
+  try {
+    const exact = await importDocxExact(bytes);
+    if (exact) {
+      await registerFonts(exact.fonts);
+      return { html: exact.html, page: exact.page, warnings: [], exact: { fonts: exact.fonts, background: exact.background } };
+    }
+  } catch {
+    /* fall through to the general importer */
+  }
   try {
     const { html, page } = await importDocxRich(bytes);
     return { html, page, warnings: [] };
@@ -184,8 +206,24 @@ async function rasterize(src: string): Promise<ResolvedImage | null> {
  * JSON -> docx), so the file never leaves the browser; only "Convert to PDF"
  * sends HTML to the server for layout.
  */
-export default function DocumentView({ file, active, onOpenPdf, notify }: OfficeViewProps) {
-  const extensions = useMemo(() => wordExtensions(), []);
+export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, notify }: OfficeViewProps) {
+  // Exact page layout: the importer fills these, the layout pass reads them.
+  const exactRef = useRef<Opened["exact"] | null>(null);
+  const pageRef = useRef<PageSetup>(A4_PAGE);
+  const [anchors, setAnchors] = useState<PlacedAnchor[]>([]);
+  const [layoutPages, setLayoutPages] = useState(0);
+  const [background, setBackground] = useState<string | null>(null);
+  const extensions = useMemo(
+    () =>
+      wordExtensions({
+        getPage: () => (exactRef.current ? pageRef.current : null),
+        onLayout: (placed, count) => {
+          setAnchors((old) => (JSON.stringify(old) === JSON.stringify(placed) ? old : placed));
+          setLayoutPages(count);
+        },
+      }),
+    [],
+  );
   const editor = useEditor({
     extensions,
     immediatelyRender: false,
@@ -217,10 +255,19 @@ export default function DocumentView({ file, active, onOpenPdf, notify }: Office
     let cancelled = false;
     setLoading(true);
     openDocx(file.bytes)
-      .then(({ html, page: setup, warnings }) => {
+      .then(({ html, page: setup, warnings, exact }) => {
         if (cancelled || editor.isDestroyed) return;
+        exactRef.current = exact ?? null;
+        pageRef.current = setup ?? A4_PAGE;
+        setBackground(exact?.background ?? null);
         setPage(setup ?? A4_PAGE);
-        editor.chain().setMeta("addToHistory", false).setContent(html, { emitUpdate: false }).run();
+        // Exact documents keep every space: a double space with one of them
+        // widened is how the export places words where the PDF had them.
+        editor
+          .chain()
+          .setMeta("addToHistory", false)
+          .setContent(html, { emitUpdate: false, ...(exact ? { parseOptions: { preserveWhitespace: "full" as const } } : {}) })
+          .run();
         setDirty(false);
         if (warnings.length) {
           notifyRef.current(
@@ -262,11 +309,11 @@ export default function DocumentView({ file, active, onOpenPdf, notify }: Office
     if (!content || !canvas || !sheet || content.offsetHeight === 0) return;
     const pagePx = page.heightPt * PT_TO_PX;
     const marginsPx = (page.marginTopPt + page.marginBottomPt) * PT_TO_PX;
-    const total = Math.max(1, Math.ceil((content.offsetHeight + marginsPx) / pagePx));
+    const total = Math.max(1, layoutPages, Math.ceil((content.offsetHeight + marginsPx) / pagePx));
     const y = canvas.scrollTop + canvas.clientHeight / 3 - sheet.offsetTop;
     const current = Math.min(total, Math.max(1, Math.floor(y / pagePx) + 1));
     setPages((p) => (p.current === current && p.total === total ? p : { current, total }));
-  }, [page]);
+  }, [page, layoutPages]);
 
   useEffect(() => {
     const content = contentRef.current;
@@ -282,7 +329,7 @@ export default function DocumentView({ file, active, onOpenPdf, notify }: Office
     if (!editor || busy) return;
     setBusy("Saving");
     try {
-      const { document, skippedImages } = await buildDocx(editor.getJSON(), { title, rasterize, page });
+      const { document, skippedImages } = await buildDocx(editor.getJSON(), { title, rasterize, page, exact: exactRef.current });
       download(await Packer.toBlob(document), docxName(file.filename));
       setDirty(false);
       notify(
@@ -308,13 +355,21 @@ export default function DocumentView({ file, active, onOpenPdf, notify }: Office
     if (!editor || busy) return;
     setBusy("Converting to PDF");
     try {
+      if (exactRef.current && onOpenPdfFile) {
+        // Exact layout: the server draws the Word document itself, with its
+        // fonts and line positions, instead of laying out HTML.
+        const { document } = await buildDocx(editor.getJSON(), { title, rasterize, page, exact: exactRef.current });
+        const blob = await Packer.toBlob(document);
+        await onOpenPdfFile(new File([blob], docxName(file.filename)), `${title}.pdf`);
+        return;
+      }
       await onOpenPdf(buildDocumentHtml(editor.getHTML(), title, "pdf", page), `${title}.pdf`);
     } catch (err) {
       notify("error", `Could not convert to PDF: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(null);
     }
-  }, [editor, busy, onOpenPdf, title, notify, page]);
+  }, [editor, busy, onOpenPdf, onOpenPdfFile, title, notify, page, file.filename]);
 
   const onKeyDown = (e: KeyboardEvent) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
@@ -627,6 +682,8 @@ export default function DocumentView({ file, active, onOpenPdf, notify }: Office
             className="word-page"
             style={
               {
+                position: "relative",
+                ...(background ? { backgroundColor: `#${background}` } : {}),
                 width: `${page.widthPt}pt`,
                 minHeight: `${pages.total * page.heightPt}pt`,
                 padding: `${page.marginTopPt}pt ${page.marginRightPt}pt ${page.marginBottomPt}pt ${page.marginLeftPt}pt`,
@@ -648,7 +705,29 @@ export default function DocumentView({ file, active, onOpenPdf, notify }: Office
               (hit ? c.setTextSelection(hit.pos) : c).run();
             }}
           >
-            <div ref={contentRef}>
+            {anchors.map((a, no) => {
+              const left = a.relX === "page" ? a.x : page.marginLeftPt + a.x;
+              const top =
+                a.page * page.heightPt +
+                (a.relY === "page" ? a.y : a.relY === "margin" ? page.marginTopPt + a.y : a.paragraphTop + a.y);
+              const style: CSSProperties = {
+                position: "absolute",
+                left: `${left}pt`,
+                top: `${top}pt`,
+                width: `${a.w}pt`,
+                height: `${a.h}pt`,
+                zIndex: a.behind ? 0 : 2,
+                pointerEvents: "none",
+                ...(a.fill ? { backgroundColor: `#${a.fill}` } : {}),
+              };
+              return a.src ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img key={no} src={a.src} alt="" style={style} />
+              ) : (
+                <div key={no} style={style} />
+              );
+            })}
+            <div ref={contentRef} style={{ position: "relative", zIndex: 1 }}>
               <EditorContent editor={editor} />
             </div>
           </div>

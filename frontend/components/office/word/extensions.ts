@@ -6,6 +6,7 @@ import Highlight from "@tiptap/extension-highlight";
 import { TableKit } from "@tiptap/extension-table";
 import Image from "@tiptap/extension-image";
 import { BLOCK_PROPS, CELL_PROPS, displayBlockCss, sanitizeCss, styleFromElement } from "./format";
+import { WordAnchorNode, WordLayoutAttributes, WordPages, WordTab, type WordPagesOptions } from "./layout";
 
 /**
  * Word's "Title" style. TipTap has no title node, so a title is an h1 carrying
@@ -93,7 +94,8 @@ const DirectFormatting = Extension.create({
   },
 });
 
-export function wordExtensions(): AnyExtension[] {
+/** The editor's extensions; ``pages`` wires exact page layout to the view. */
+export function wordExtensions(pages?: WordPagesOptions): AnyExtension[] {
   return [
     StarterKit.configure({
       link: { openOnClick: false, autolink: true, defaultProtocol: "https" },
@@ -122,5 +124,10 @@ export function wordExtensions(): AnyExtension[] {
     }),
     WordStyles,
     DirectFormatting,
+    // Exact layout for documents from the PDF -> Word export (see layout.ts).
+    WordLayoutAttributes,
+    WordTab,
+    WordAnchorNode,
+    WordPages.configure(pages ?? {}),
   ];
 }

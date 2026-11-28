@@ -342,6 +342,13 @@ function OfficeTab({ file, active }: { file: OfficeFile; active: boolean }) {
         useEditor.getState().notify("success", `Opened ${result.document.filename} in the PDF editor`);
       });
     },
+    onOpenPdfFile: async (docx: File) => {
+      await useEditor.getState().run("Converting to PDF", async () => {
+        const result = await api.convertToPdf([docx]);
+        await showPdf(result.document);
+        useEditor.getState().notify("success", `Opened ${result.document.filename} in the PDF editor`);
+      });
+    },
   };
   return (
     <div className={active ? "flex min-h-0 flex-1 flex-col" : "hidden"}>

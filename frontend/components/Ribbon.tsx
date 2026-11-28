@@ -464,9 +464,10 @@ export default function Ribbon() {
 
   function ConvertTab() {
     const exportAs = (format: string) =>
-      doc && void run(`Exporting ${format}`, () =>
-        api.exportAs(doc.id, format, doc.filename.replace(/\.pdf$/i, "")),
-      );
+      doc && void run(`Exporting ${format}`, async () => {
+        const notes = await api.exportAs(doc.id, format, doc.filename.replace(/\.pdf$/i, ""));
+        notes.forEach((note) => notify("info", note));
+      });
     // Word, Excel and CSV land in their own editors, ready to edit and save.
     const openAs = (format: "docx" | "xlsx" | "csv") =>
       doc && void run(`Converting to ${format === "docx" ? "Word" : format === "xlsx" ? "Excel" : "CSV"}`, async () => {
@@ -483,7 +484,10 @@ export default function Ribbon() {
           />
         </Group>
         <Group title="Office">
-          <Cmd icon={<Icon.Export size={20} />} label="Word" disabled={!has} onClick={() => openAs("docx")} />
+          {/* The .docx keeps fonts, spacing and layout for Microsoft Word; the
+              built-in editor is simpler and shows a plainer version. */}
+          <Cmd icon={<Icon.Export size={20} />} label="Word" disabled={!has} onClick={() => exportAs("docx")} />
+          <Cmd icon={<Icon.Export size={20} />} label="Edit as Word" disabled={!has} onClick={() => openAs("docx")} />
           <Cmd icon={<Icon.Export size={20} />} label="Excel" disabled={!has} onClick={() => openAs("xlsx")} />
           <Cmd icon={<Icon.Export size={20} />} label="PowerPoint" disabled={!has} onClick={() => exportAs("pptx")} />
         </Group>

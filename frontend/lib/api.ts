@@ -62,7 +62,11 @@ const json = (body: unknown): RequestInit => ({
 });
 
 /** Trigger a browser download from an endpoint that streams a file. */
-async function downloadFrom(path: string, fallbackName: string): Promise<void> {
+/**
+ * Download a file. Resolves to the server's notes about it (an export can say,
+ * for example, that a font is only partly embedded).
+ */
+async function downloadFrom(path: string, fallbackName: string): Promise<string[]> {
   const response = await fetch(`${BASE}${path}`);
   if (!response.ok) {
     let detail = `Download failed (${response.status})`;
@@ -90,6 +94,18 @@ async function downloadFrom(path: string, fallbackName: string): Promise<void> {
   anchor.remove();
   // Give the browser a tick to start the download before revoking.
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return exportNotes(response);
+}
+
+function exportNotes(response: Response): string[] {
+  const raw = response.headers.get("X-Export-Notes");
+  if (!raw) return [];
+  try {
+    const notes = JSON.parse(decodeURIComponent(raw));
+    return Array.isArray(notes) ? notes.map(String) : [];
+  } catch {
+    return [];
+  }
 }
 
 export const api = {
