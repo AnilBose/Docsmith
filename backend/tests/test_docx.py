@@ -325,6 +325,36 @@ def main() -> int:
         docx_writer._LIBRARY = None
         shutil.rmtree(folder, ignore_errors=True)
 
+    print("\n[8] A doubled space between words becomes one normal space")
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_font(fontname="R", fontfile=REGULAR)
+    slip = "Skills: alpha, beta,  gamma, delta, epsilon, zeta, eta, theta."
+    design = "mail@example.com  |  +1 555 0100  |  Springfield"
+    page.insert_text((40, 100), slip, fontname="R", fontsize=10.5)
+    page.insert_text((40, 140), design, fontname="R", fontsize=10.5)
+    session = store.open(doc.tobytes(), "spaces.pdf")
+    original = session.doc
+    back = docx_render.to_pdf(docx_writer.to_docx(session))
+    check("the document is drawn", back is not None)
+    if back is not None:
+        back = fitz.open("pdf", back)
+        space = fitz.Font(fontfile=REGULAR).text_length(" ", 10.5)
+
+        def gaps(doc, baseline):
+            words = sorted((w for w in doc[0].get_text("words") if abs(w[3] - baseline) < 4), key=lambda w: w[0])
+            return {words[i][4] + " " + words[i + 1][4]: words[i + 1][0] - words[i][2] for i in range(len(words) - 1)}
+
+        slip_gaps, design_before, design_after = gaps(back, 100), gaps(original, 140), gaps(back, 140)
+        check("every word comes back", [w[4] for w in original[0].get_text("words")] == [w[4] for w in back[0].get_text("words")])
+        check("the doubled space is a normal space", abs(slip_gaps.get("beta, gamma,", 99) - space) < 0.5,
+              "{0:.2f} vs {1:.2f}".format(slip_gaps.get("beta, gamma,", 99), space))
+        check("the other spaces on that line are untouched", all(abs(g - space) < 0.5 for g in slip_gaps.values()))
+        check("evenly wide gaps (separators) keep their width",
+              design_before.keys() == design_after.keys()
+              and all(abs(design_before[k] - design_after[k]) < 0.6 for k in design_before),
+              str((design_before, design_after)))
+
     print("\n" + "=" * 62)
     print("PASSED {0}   FAILED {1}".format(len(PASSES), len(FAILURES)))
     print("=" * 62)

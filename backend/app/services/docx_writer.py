@@ -54,6 +54,9 @@ _RENDER_ZOOM = 4.0                 # pictures and complex art, as 288 dpi PNG
 # A page whose last line leaves more than this share of the page empty ended
 # on purpose (a title page, the end of a chapter) and keeps a hard page break.
 _NATURAL_SLACK = 0.35
+# A gap this many spaces wide (min, max) is a doubled space typed by mistake:
+# it is written as one normal space.
+_DOUBLED_SPACE = (1.6, 4.0)
 
 _ALIGN = {
     "left": WD_ALIGN_PARAGRAPH.LEFT,
@@ -912,6 +915,44 @@ def _pictures(page: fitz.Page, rects: list[fitz.Rect]) -> list[Art]:
     return out
 
 
+def _plain_spacing(chars, index: textsvc.PageIndex, space_of) -> bool:
+    """Whether most gaps between words on this line are single spaces."""
+    ratios = []
+    for i, char in enumerate(chars):
+        if not char.ch.isspace() or i == 0 or chars[i - 1].ch.isspace():
+            continue
+        end = i
+        while end + 1 < len(chars) and chars[end + 1].ch.isspace():
+            end += 1
+        span = index.spans.get(char.span_id)
+        if end + 1 >= len(chars) or span is None or chars[i - 1].bbox.is_empty or chars[end + 1].bbox.is_empty:
+            continue
+        space = space_of(span)
+        if space > 0:
+            ratios.append((chars[end + 1].bbox.x0 - chars[i - 1].bbox.x1) / space)
+    return bool(ratios) and statistics.median(ratios) <= _DOUBLED_SPACE[0] * 0.8
+
+
+def _doubled_run(chars, i: int, index: textsvc.PageIndex, space_of) -> bool:
+    """Whether the run of spaces around ``chars[i]`` is a doubled space between
+    two words (not an alignment gap), so all but its first space can go."""
+    start = i
+    while start > 0 and chars[start - 1].ch.isspace():
+        start -= 1
+    end = i
+    while end + 1 < len(chars) and chars[end + 1].ch.isspace():
+        end += 1
+    if start == 0 or end + 1 >= len(chars):
+        return False
+    before, after = chars[start - 1], chars[end + 1]
+    span = index.spans.get(chars[start].span_id)
+    if span is None or before.bbox.is_empty or after.bbox.is_empty:
+        return False
+    space = space_of(span)
+    gap = after.bbox.x0 - before.bbox.x1
+    return space > 0 and gap <= _DOUBLED_SPACE[1] * space
+
+
 def _segment(para: parasvc.Paragraph, index: textsvc.PageIndex, links, bullet_art, colour_of, space_of,
              only: int | None = None) -> Segment:
     """``para`` as Word text; ``only`` limits it to one of its lines."""
@@ -946,8 +987,19 @@ def _segment(para: parasvc.Paragraph, index: textsvc.PageIndex, links, bullet_ar
             ends.append(ink[-1].bbox.x1)
         # Word cannot store every size exactly and sets text a fraction wider
         # or narrower; each space takes up the difference (in 0.05pt steps) so
-        # every word starts where the PDF has it. Wide gaps keep their width.
+        # every word starts where the PDF has it. A gap that is plainly a
+        # doubled space (up to a few spaces wide) becomes one normal space and
+        # the rest of the line moves up; wider gaps (alignment) keep their width.
+        # A doubled space is a slip only where single spaces are the rule on the
+        # line; evenly wide gaps (" | " separators, spread-out text) are design.
+        tidy = _plain_spacing(chars, index, space_of)
+        # Several spaces in a row between words count as one gap (decided below).
+        if tidy:
+            chars = [c for i, c in enumerate(chars)
+                     if not (c.ch.isspace() and 0 < i < len(chars) - 1 and chars[i - 1].ch.isspace()
+                             and _doubled_run(chars, i, index, space_of))]
         cursor = ink[0].bbox.x0 if ink else 0.0
+        shift = 0.0                                # how far collapsed gaps moved the rest of the line
         for position, char in enumerate(chars):
             span = index.spans.get(char.span_id)
             if span is None:
@@ -957,7 +1009,10 @@ def _segment(para: parasvc.Paragraph, index: textsvc.PageIndex, links, bullet_ar
             spacing = 0
             if (char.ch.isspace() and following is not None and not following.ch.isspace()
                     and not following.bbox.is_empty and para.align != "justify"):
-                delta = following.bbox.x0 - (cursor + advance)
+                delta = following.bbox.x0 - shift - (cursor + advance)
+                if tidy and advance > 0 and _DOUBLED_SPACE[0] * advance <= advance + delta <= _DOUBLED_SPACE[1] * advance:
+                    shift += delta
+                    delta = 0.0
                 if abs(delta) >= 0.04:
                     spacing = max(int(round(delta * 20)), -int(advance * 20))
             push(char.ch.replace(" ", " "), span, link_at(char), spacing)
