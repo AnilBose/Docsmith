@@ -173,6 +173,7 @@ class Paragraph:
         only_line: int | None = None,
         overrides: dict[str, dict] | None = None,
         texts: dict[str, str] | None = None,
+        drop: set[str] | frozenset[str] = frozenset(),
     ) -> list[dict]:
         """The paragraph as styled runs, soft wraps joined back into spaces.
 
@@ -180,6 +181,8 @@ class Paragraph:
         ``bold`` or ``size``) and ``texts`` gives chosen spans new text of the
         same length (a case change), so one part of a line -- the value after a
         bold label -- can change while the line is rewritten as one piece.
+        ``drop`` leaves chosen spans out (deleting one part of a line); the
+        spaces on either side of the hole collapse into one.
         """
         runs: list[dict] = []
         natural = self.space_width or 0.28 * self.size
@@ -239,10 +242,28 @@ class Paragraph:
                 if tail and not tail[-1].isspace() and not tail.endswith(("-", "‐")):
                     runs[-1]["text"] += " "
             previous: textsvc.Char | None = None
+            cut = False
             for no_char, char in enumerate(chars):
                 span = _span_of(line, char.span_id)
                 if span is None:
                     continue
+                if char.span_id in drop:
+                    cut = True
+                    continue
+                if cut:
+                    tail = runs[-1]["text"] if runs else ""
+                    if char.ch.isspace():
+                        if not tail or tail[-1].isspace():
+                            continue          # one space is enough across the hole
+                    else:
+                        # Words that were set apart without a space glyph get
+                        # an ordinary space, not the width of what was removed.
+                        if previous is not None and tail and not tail[-1].isspace():
+                            push(" ", span)
+                        push(char_text(char), span)
+                        previous = char
+                        cut = False
+                        continue
                 following = chars[no_char + 1] if no_char + 1 < len(chars) else None
                 if char.ch == " " and following is not None:
                     effective = following.bbox.x0 - char.bbox.x0
@@ -260,6 +281,14 @@ class Paragraph:
                     push_space(char.bbox.x0 - previous.bbox.x1, span)
                 push(char_text(char), span)
                 previous = char
+        if drop:
+            # A hole at the start or end leaves bare spaces behind.
+            while runs and not runs[0]["text"].strip():
+                runs.pop(0)
+            if runs:
+                runs[0]["text"] = runs[0]["text"].lstrip()
+            while runs and not runs[-1]["text"].strip():
+                runs.pop()
         if runs:
             runs[-1]["text"] = runs[-1]["text"].rstrip()
             if not runs[-1]["text"]:

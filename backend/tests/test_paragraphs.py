@@ -293,7 +293,7 @@ def label_and_value_line() -> None:
     if not (os.path.exists(regular) and os.path.exists(bold)):
         print("  SKIP  needs Arial regular and bold from C:\\Windows\\Fonts")
         return
-    from app.routers.text import _restyle_runs
+    from app.routers.text import _delete_runs, _restyle_runs
 
     label, value = "Cloud & DevOps:", " AWS Services, CodeBuild, Docker, GitHub"
 
@@ -341,6 +341,130 @@ def label_and_value_line() -> None:
     text = session.doc[0].get_text()
     check("case change on the value only", "Cloud & DevOps: AWS SERVICES, CODEBUILD" in text.replace("\xa0", " "), repr(text[:80]))
     check("case change keeps the line one paragraph", len(line_paragraphs(session)) == 1)
+
+    # Deleting only the value leaves the label, colon and all, and the next line.
+    session = fresh_session()
+    databases = baseline_of(session, 0, "Databases")
+    _delete_runs(session, 0, value_ids(session), True)
+    text = session.doc[0].get_text().replace("\xa0", " ")
+    check("deleting the value keeps the label", "Cloud & DevOps:" in text and "AWS" not in text, repr(text[:60]))
+    check("the line after it did not move", abs(baseline_of(session, 0, "Databases") - databases) < 0.1)
+
+
+def delete_closes_gap() -> None:
+    """The Delete text button removes a paragraph like a word processor does."""
+    from app.routers.text import _delete_runs
+
+    session = fresh()
+    para = find(session, 0, "Bravo")
+    charlie = find(session, 0, "Charlie")
+    heading_before = baseline_of(session, 0, "PROJECTS")
+    footer_before = baseline_of(session, 0, "1")
+    bullets_before = bullets(session, 0)
+    _delete_runs(session, 0, para.span_ids, True)
+    check("deleted text is gone", "Bravo" not in session.doc[0].get_text())
+    check("its bullet went with it", bullets(session, 0) == bullets_before - 1)
+    pulled = baseline_of(session, 0, "Charlie")
+    check("next item moved into its place", pulled is not None and abs(pulled - para.first_baseline) < 0.3,
+          "{0} vs {1}".format(pulled, para.first_baseline))
+    rise = heading_before - baseline_of(session, 0, "PROJECTS")
+    check("everything below moved up the same amount",
+          abs(rise - (charlie.first_baseline - para.first_baseline)) < 0.3, str(rise))
+    check("footer stayed put", abs(baseline_of(session, 0, "1") - footer_before) < 0.01)
+
+    session = fresh()
+    before = rows(session, 0)
+    ids = find(session, 0, "Bravo").span_ids + find(session, 0, "Charlie").span_ids
+    history = session.history_size
+    _delete_runs(session, 0, ids, True)
+    text = session.doc[0].get_text()
+    check("two paragraphs deleted at once", "Bravo" not in text and "Charlie" not in text)
+    check("one undo step for both", session.history_size == history + 1)
+    session.undo()
+    check("undo brings both back where they were", rows(session, 0) == before)
+
+    session = fresh()
+    para = find(session, 0, "Bravo")
+    charlie = baseline_of(session, 0, "Charlie")
+    _delete_runs(session, 0, para.span_ids, False)
+    check("keeping the space leaves the text below alone",
+          "Bravo" not in session.doc[0].get_text() and abs(baseline_of(session, 0, "Charlie") - charlie) < 0.01)
+
+    # Browsers draw list bullets as small filled shapes, not characters.
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    for no, word in enumerate(["Firstitem", "Seconditem", "Thirditem"]):
+        base = 100 + no * 30
+        page.draw_circle((TEXT_X - 8, base - 3), 1.8, color=None, fill=(0, 0, 0))
+        page.insert_text((TEXT_X, base), word + " text of a vector bullet item", fontname="helv", fontsize=SIZE)
+    session = store.open(doc.tobytes(), "dots.pdf")
+
+    def dots():
+        return sorted(round(fitz.Rect(d["rect"]).y0, 1) for d in session.doc[0].get_drawings()
+                      if fitz.Rect(d["rect"]).width < 6)
+
+    first_dots = dots()
+    second = find(session, 0, "Seconditem")
+    _delete_runs(session, 0, second.span_ids, True)
+    check("a drawn bullet goes with its item", len(dots()) == 2, str(dots()))
+    check("the item below and its bullet moved up",
+          abs(baseline_of(session, 0, "Thirditem") - 130) < 0.3 and abs(dots()[1] - first_dots[1]) < 0.3,
+          "{0} {1}".format(baseline_of(session, 0, "Thirditem"), dots()))
+
+
+def delete_pulls_next_page_up() -> None:
+    """Deleting at the end of a full page moves the next page's content up."""
+    from app.routers.text import _delete_runs
+
+    def build() -> bytes:
+        global LABELS
+        LABELS = iter(["Item{0}".format(n) for n in range(1, 200)])
+        doc = fitz.open()
+        page = new_page(doc, 1)
+        y = heading(page, 28, "EXPERIENCE")
+        while y < 735:                       # full: the next section did not fit
+            y = bullet(page, y, LOREM[:22])
+        page = new_page(doc, 2)
+        y = heading(page, 28, "PROJECTS")
+        for _ in range(3):
+            y = bullet(page, y, LOREM[:22])
+        y = heading(page, y + 6, "LANGUAGES")
+        page.insert_text((LEFT, y), "English, Malayalam, Hindi", fontname="helv", fontsize=SIZE)
+        return doc.tobytes()
+
+    def words(session) -> list[str]:
+        return [w for page in session.doc for w in page.get_text().split()
+                if w not in ("1", "2", "•") and w.isalnum() or "," in w or "." in w]
+
+    session = store.open(build(), "full.pdf")
+    before = words(session)
+    footer = [baseline_of(session, pno, str(pno + 1)) for pno in (0, 1)]
+    last_two = [p for p in paragraphs(session, 0) if p.plain_text().startswith("Item")][-2:]
+    _delete_runs(session, 0, [sid for p in last_two for sid in p.span_ids], True)
+    page1 = session.doc[0].get_text()
+    expected = list(before)
+    for para in last_two:      # remove exactly those two items' words
+        text = [w for w in para.plain_text().split() if w.isprintable() and w != "•"]
+        at = next(i for i in range(len(expected)) if expected[i:i + len(text)] == text)
+        del expected[at:at + len(text)]
+    check("the next page's heading moved up", "PROJECTS" in page1, page1[-120:])
+    first_item = paragraphs(session, 0)[-1].plain_text()
+    check("its first item came with it", "PROJECTS" in page1 and not first_item.startswith("PROJECTS"),
+          first_item[:30])
+    after = words(session)
+    check("every other word kept, in order", after == expected,
+          str([(x, y) for x, y in zip(after, expected) if x != y][:3]) + " {0} vs {1}".format(len(after), len(expected)))
+    footer_after = [baseline_of(session, pno, str(pno + 1)) for pno in (0, 1)]
+    check("page numbers stayed put", footer_after == footer, "{0} -> {1}".format(footer, footer_after))
+    top2 = min(w[1] for w in session.doc[1].get_text("words") if w[4] != "2")
+    check("the rest of page 2 moved up to its top", top2 < 60, str(top2))
+
+    # The sample's first page ends early on purpose: deleting there never
+    # pulls the next page's content in.
+    session = fresh()
+    page2 = rows(session, 1)
+    _delete_runs(session, 0, find(session, 0, "Bravo").span_ids, True)
+    check("a page that ended early keeps its break", rows(session, 1) == page2)
 
 
 def main() -> int:
@@ -441,6 +565,10 @@ def main() -> int:
     pulled = baseline_of(session, 0, "Charlie")
     check("next item moved into its place", pulled is not None and abs(pulled - para.first_baseline) < 0.3,
           "{0} vs {1}".format(pulled, para.first_baseline))
+
+    print("\n[6b] Delete text closes the gap it leaves")
+    delete_closes_gap()
+    delete_pulls_next_page_up()
 
     print("\n[7] Backspace at the start removes blank space above")
     session = fresh()

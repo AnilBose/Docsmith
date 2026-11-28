@@ -118,6 +118,8 @@ interface EditorState {
     spanIds: string[],
     change: { style?: TextStyleInput; case?: "upper" | "lower" | "title" | "sentence" | "toggle" },
   ) => Promise<void>;
+  /** Delete runs; with closeGap the text below moves up into the space. */
+  deleteText: (page: number, spanIds: string[], closeGap: boolean) => Promise<void>;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
 
@@ -415,6 +417,27 @@ export const useEditor = create<EditorState>((set, get) => ({
       get().setDocument(result.document);
       if (result.warnings?.length) {
         result.warnings.forEach((warning) => get().notify("info", warning));
+      }
+      await get().loadLayout(page, true);
+    });
+  },
+
+  deleteText: async (page, spanIds, closeGap) => {
+    const { doc, layouts } = get();
+    if (!doc || spanIds.length === 0) return;
+    await get().run("Deleting text", async () => {
+      const result = await api.deleteText(doc.id, {
+        page,
+        spanIds,
+        closeGap,
+        version: layouts[page]?.version,
+      });
+      get().setDocument(result.document);
+      set({ selectedSpanIds: [] });
+      if (result.warnings?.length) {
+        result.warnings.forEach((warning) => get().notify("info", warning));
+      } else {
+        get().notify("success", "Text deleted");
       }
       await get().loadLayout(page, true);
     });

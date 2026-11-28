@@ -80,6 +80,15 @@ class RestylePayload(BaseModel):
     version: int | None = None
 
 
+class DeletePayload(BaseModel):
+    page: int = Field(ge=0)
+    spanIds: list[str] = Field(min_length=1, max_length=5000)
+    # Move the content below up into the space the text leaves; off erases the
+    # text and leaves the space empty.
+    closeGap: bool = True
+    version: int | None = None
+
+
 class SearchPayload(BaseModel):
     query: str
     regex: bool = False
@@ -226,6 +235,33 @@ def restyle(doc_id: str, payload: RestylePayload = Body(...)):
         )
     style = payload.style.model_dump(exclude_none=True) if payload.style else {}
     result = _guard(lambda: _restyle_runs(session, payload.page, payload.spanIds, style, payload.case))
+    return {**result, "document": summarize(session)}
+
+
+def _delete_runs(session, page: int, span_ids: list[str], close_gap: bool) -> dict:
+    """Delete runs; with ``close_gap`` the text below moves up into the space."""
+    with session.lock:
+        if close_gap:
+            result = reflowsvc.delete_spans(session, page, span_ids)
+            if result is not None:
+                return result
+        result = textsvc.apply_edits(session, [{"page": page, "action": "delete", "spanIds": span_ids}])
+        if close_gap:
+            result["warnings"] = [
+                "This text is not part of one paragraph, so it was erased and the space it used is left empty."
+            ]
+        return result
+
+
+@router.post("/delete")
+def delete(doc_id: str, payload: DeletePayload = Body(...)):
+    """Delete selected runs, closing the space they leave like a word processor."""
+    session = get_session(doc_id)
+    if payload.version is not None and payload.version != session.version:
+        raise HTTPException(
+            status_code=409, detail="The document changed since this page was loaded. Try again."
+        )
+    result = _guard(lambda: _delete_runs(session, payload.page, payload.spanIds, payload.closeGap))
     return {**result, "document": summarize(session)}
 
 

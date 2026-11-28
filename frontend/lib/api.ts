@@ -158,6 +158,19 @@ export const api = {
       json(payload),
     ),
 
+  /**
+   * Delete selected runs. With closeGap the content below moves up into the
+   * space, as in a word processor; a part of a line is cut out of its line.
+   */
+  deleteText: (
+    id: string,
+    payload: { page: number; spanIds: string[]; closeGap: boolean; version?: number },
+  ) =>
+    request<{ applied: number; warnings?: string[]; document: DocumentSummary }>(
+      `/api/documents/${id}/text/delete`,
+      json(payload),
+    ),
+
   /** Rewrite a whole paragraph; the content after it reflows across pages. */
   editParagraph: (
     id: string,

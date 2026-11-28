@@ -92,6 +92,19 @@ class DocumentSession:
             self._undo.pop(0)
         self._redo.clear()
 
+    @property
+    def history_size(self) -> int:
+        return len(self._undo)
+
+    def squash_history(self, since: int) -> None:
+        """Fold the checkpoints made after ``since`` into one undo step.
+
+        An operation built from several smaller ones (deleting three paragraphs
+        one after another) then undoes in a single step.
+        """
+        if 0 <= since < len(self._undo):
+            del self._undo[since + 1:]
+
     def reload(self) -> None:
         """Reopen the document from its own bytes, dropping MuPDF's page caches.
 

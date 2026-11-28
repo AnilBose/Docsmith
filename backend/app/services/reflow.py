@@ -48,6 +48,9 @@ _PAD = 0.8
 _MAX_NEW_PAGES = 50
 # A strip this short that hugs what follows it is treated as a heading.
 _HEADING_MAX_HEIGHT = 40.0
+# A page whose body leaves more than this share of it empty ended on purpose
+# (a title page, the end of a chapter): content is not pulled up into it.
+_NATURAL_SLACK = 0.35
 
 
 # --------------------------------------------------------------------------- #
@@ -179,41 +182,54 @@ def _signature(group: Group) -> str:
     return re.sub(r"\s+", " ", re.sub(r"\d+", "#", group.text.lower())).strip()
 
 
-def _edge(groups: list[Group], height: float, top: bool) -> Group | None:
-    if len(groups) < 2:
+def _edge(groups: list[Group], height: float, top: bool, strict: bool = True) -> Group | None:
+    """The band at the top or bottom edge of a page, if one sits in the edge zone.
+
+    ``strict`` also asks for a clear gap to the body. A band repeated on other
+    pages needs no gap: a full page runs right up to its footer, and a page
+    whose body has moved away holds nothing but it.
+    """
+    if not groups or (strict and len(groups) < 2):
         return None
     if top:
-        group, neighbour = groups[0], groups[1]
-        if group.bottom <= height * _EDGE_ZONE and neighbour.top - group.bottom >= _EDGE_GAP:
-            return group
+        group = groups[0]
+        if group.bottom > height * _EDGE_ZONE:
+            return None
+        if strict and groups[1].top - group.bottom < _EDGE_GAP:
+            return None
     else:
-        group, neighbour = groups[-1], groups[-2]
-        if group.top >= height * (1 - _EDGE_ZONE) and group.top - neighbour.bottom >= _EDGE_GAP:
-            return group
-    return None
+        group = groups[-1]
+        if group.top < height * (1 - _EDGE_ZONE):
+            return None
+        if strict and group.top - groups[-2].bottom < _EDGE_GAP:
+            return None
+    return group
 
 
 def _confirmed_edges(per_page: list[list[Group]], heights: list[float], top: bool) -> list[Group | None]:
     """Header/footer bands: page numbers, or bands repeated on most pages."""
     candidates = [_edge(groups, h, top) for groups, h in zip(per_page, heights)]
+    loose = [_edge(groups, h, top, strict=False) for groups, h in zip(per_page, heights)]
     confirmed: list[Group | None] = [None] * len(candidates)
-    for no, candidate in enumerate(candidates):
+    for no, candidate in enumerate(loose):
         if candidate is None:
             continue
-        if _PAGE_NUMBER_RE.match(candidate.text):
+        if candidates[no] is not None and _PAGE_NUMBER_RE.match(candidate.text):
             confirmed[no] = candidate
             continue
-        if len(candidates) < 2:
+        if len(loose) < 2:
             continue
         peers = [
             other
-            for other_no, other in enumerate(candidates)
+            for other_no, other in enumerate(loose)
             if other_no != no
             and other is not None
             and abs(other.top - candidate.top) <= 4
             and _signature(other) == _signature(candidate)
         ]
-        if len(peers) >= max(1, (len(candidates) - 1) // 2):
+        # Same words at the same height on most pages, and no taller than a
+        # few lines: a running header or footer, not body text.
+        if candidate.bottom - candidate.top <= _HEADING_MAX_HEIGHT and len(peers) >= max(1, (len(loose) - 1) // 2):
             confirmed[no] = candidate
     return confirmed
 
@@ -464,8 +480,7 @@ def _layout(queue: list[Strip], first_top: float, limit: float) -> tuple[list[tu
             # what precedes it, so never strand it at the bottom of a page.
             while len(placements) > 1:
                 last, _top = placements[-1]
-                is_heading = last.height <= _HEADING_MAX_HEIGHT and carry[0].gap < 0.6 * last.gap
-                if not is_heading:
+                if not _is_heading(last, carry[0]):
                     break
                 placements.pop()
                 carry.insert(0, last)
@@ -600,6 +615,7 @@ class _Flow:
         self.snapshots: dict[int, fitz.Document] = {}
         self.changed: set[int] = set()
         self.added = 0
+        self.removed = 0
         self.warnings: list[str] = []
         self.missing: set[str] = set()
 
@@ -772,6 +788,10 @@ class _Flow:
         if para.marker is not None:
             old_bottom = max(old_bottom, para.marker.bbox.y1)
         body = [e for e in frame.body if not _is_own(e, own)]
+        # A deleted list item takes its bullet along even when the bullet is a
+        # drawn dot or a picture rather than a character.
+        bullet_art = _marker_art(body, para) if deleting and para.marker is None else []
+        body = [e for e in body if not any(e is art for art in bullet_art)]
         region_top = old_bottom
         while True:
             reaching = [e.rect.y1 for e in body if e.rect.y0 < region_top - 0.5 and e.rect.y1 > region_top]
@@ -798,6 +818,14 @@ class _Flow:
             if not deleting and any(fitz.Rect(link["from"]).intersects(rect) for rect in own)
         ]
         textsvc.erase_rects(page, erase, keep)
+        if bullet_art:
+            for art in bullet_art:
+                page.add_redact_annot((art.extent or art.rect) + (-0.5, -0.5, 0.5, 0.5))
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_REMOVE,
+                graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                text=fitz.PDF_REDACT_TEXT_NONE,
+            )
         self.changed.add(pno)
 
         if not reflow:
@@ -817,6 +845,14 @@ class _Flow:
             if below:
                 below[0].gap = 0.0
             queue, first_top = below, old_top - lift
+            ink = [e.rect for e in frame.body if _is_own(e, own)] + [a.rect for a in bullet_art]
+            above = [e.rect.y1 for e in body if e.rect.y1 <= old_top + 0.5]
+            if below and ink and above and lift <= 0.01:
+                # What follows keeps the larger of the two spaces, as in a
+                # word processor: the next bullet takes the deleted one's place,
+                # but a heading keeps the space it had above it.
+                top_ink, bottom_ink, prior = min(r.y0 for r in ink), max(r.y1 for r in ink), max(above)
+                first_top = prior + max(top_ink - prior, below[0].top - bottom_ink)
         placements, carry = _layout(queue, first_top, frame.limit)
 
         moved_below = any(s.src is snap and abs(top - s.top) > 0.01 for s, top in placements) or any(
@@ -833,6 +869,74 @@ class _Flow:
         block_gap = statistics.median(gaps) if gaps else para.pitch * 0.5
         default_top = min((f.top for f in layout if f.top is not None), default=36.0)
         self._cascade(carry, pno + 1, layout, block_gap, default_top)
+
+        # Space freed at the bottom of the page is filled from the next page,
+        # as a word processor repaginates after a deletion.
+        new_bottom = rows[-1].bottom if rows else old_top
+        if not carry and (deleting or lift > 0.01 or new_bottom < old_bottom - 0.5):
+            natural = {
+                no for no, f in enumerate(layout)
+                if f.body and f.top is not None
+                and f.limit - max(e.rect.y1 for e in f.body) <= _NATURAL_SLACK * (f.limit - f.top)
+            }
+            self._pull_up(pno, default_top, natural)
+
+    def _pull_up(self, pno: int, default_top: float, natural: set[int]) -> None:
+        """Move content from the following pages up into free space at their ends.
+
+        The top blocks of the next page move onto this page while they fit, a
+        heading only together with what follows it; what stays behind moves up
+        to the top of its page, which frees space there for the page after it.
+        Only pages that ran full before the edit (``natural``: the next page
+        began because nothing more fitted) or that this has emptied take
+        content; a page that ended early on purpose keeps its break. A last
+        page left with nothing but its header or footer is removed.
+        """
+        doc = self.doc
+        emptied: set[int] = set()
+        while pno + 1 < doc.page_count:
+            page, source = doc[pno], doc[pno + 1]
+            if source.rotation or abs(page.rect.width - source.rect.width) > 1:
+                break
+            layout = frames(doc)
+            here, nxt = layout[pno], layout[pno + 1]
+            if not nxt.body or (pno not in natural and here.body):
+                break
+            snap = fitz.open()
+            snap.insert_pdf(doc, from_page=pno + 1, to_page=pno + 1)
+            try:
+                strips = _strips(_groups(nxt.body), snap, page.rect.width, None)
+                if not strips:
+                    break
+                if here.body:
+                    strips[0].gap = _matched_gap(strips[0], snap[0], _groups(nxt.body), [(page, _groups(here.body))])
+                    first_top = max(e.rect.y1 for e in here.body) + strips[0].gap
+                else:
+                    first_top = here.top if here.top is not None else (nxt.top if nxt.top is not None else default_top)
+                if first_top + strips[0].height > here.limit + 0.5:
+                    break
+                placements, carry = _layout(strips, first_top, here.limit)
+                if carry and len(placements) == 1 and _is_heading(placements[0][0], carry[0]):
+                    break   # a heading alone at the bottom of a page
+                _clear_strips(source, strips, nxt.background_image)
+                for strip, top in placements:
+                    _place(page, strip, top)
+                if carry:
+                    rest_top = nxt.top if nxt.top is not None else default_top
+                    for strip, top in _layout(carry, rest_top, nxt.limit)[0]:
+                        _place(source, strip, top)
+                else:
+                    emptied.add(pno + 1)
+                self.changed.update({pno, pno + 1})
+            finally:
+                snap.close()
+            pno += 1
+
+        while doc.page_count > 1 and doc.page_count - 1 in emptied and not frames(doc)[-1].body:
+            emptied.discard(doc.page_count - 1)
+            self.changed.discard(doc.page_count - 1)
+            doc.delete_page(doc.page_count - 1)
+            self.removed += 1
 
     def _cascade(self, carry: list[Strip], pno: int, layout: list[Frame], block_gap: float, default_top: float) -> None:
         """Push overflow onto the following pages, adding pages at the end."""
@@ -884,11 +988,87 @@ class _Flow:
         return page
 
 
+def _band_style(page: fitz.Page, top: float, bottom: float) -> tuple[str, float] | None:
+    """Font and size of the first text in a horizontal band: what kind of line it is."""
+    first = None
+    clip = fitz.Rect(0, top - 0.5, page.rect.width, bottom + 0.5)
+    for block in page.get_text("dict", clip=clip)["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                if span["text"].strip():
+                    key = (round(span["bbox"][1], 1), span["bbox"][0])
+                    if first is None or key < first[0]:
+                        first = (key, (span["font"], round(span["size"], 1)))
+    return first[1] if first else None
+
+
+def _matched_gap(
+    strip: Strip, page: fitz.Page, siblings: list[Group], others: list[tuple[fitz.Page, list[Group]]]
+) -> float:
+    """The space to leave above ``strip`` when it moves up under other content.
+
+    It was the first thing on its page, so it has no gap of its own. Lines of
+    the same kind (a heading set like "Envision") elsewhere show the spacing
+    the document uses above them; failing that, the usual gap between blocks.
+    """
+    style = _band_style(page, strip.top, strip.bottom)
+    same, every = [], []
+    for source, groups in [(page, siblings)] + others:
+        for previous, group in zip(groups, groups[1:]):
+            gap = group.top - previous.bottom
+            if gap <= 0:
+                continue
+            every.append(gap)
+            if style is not None and _band_style(source, group.top, group.bottom) == style:
+                same.append(gap)
+    pool = same or every
+    return statistics.median(pool) if pool else 6.0
+
+
+def _is_heading(strip: Strip, following: Strip) -> bool:
+    """A short block that hugs what follows it more than what precedes it.
+
+    Clearly closer (under 60% of the space above) is enough; somewhat closer
+    counts when it is also set in a different font or size from what follows,
+    as a bold "Envision" over its regular bullets is. List items look alike,
+    so they never qualify that way.
+    """
+    if strip.height > _HEADING_MAX_HEIGHT or following.gap >= strip.gap:
+        return False
+    if following.gap < 0.6 * strip.gap:
+        return True
+    return _band_style(strip.src[0], strip.top, strip.bottom) != _band_style(
+        following.src[0], following.top, following.bottom
+    )
+
+
 def _own_rects(para: parasvc.Paragraph, with_marker: bool) -> list[fitz.Rect]:
     own = [fitz.Rect(line.bbox) for line in para.lines]
     if with_marker and para.marker is not None:
         own.append(fitz.Rect(para.marker.bbox))
     return own
+
+
+def _marker_art(body: list[Element], para: parasvc.Paragraph) -> list[Element]:
+    """Drawn or pictured bullets just left of the paragraph's first line.
+
+    Browsers and many word processors draw list bullets as small filled
+    shapes, which the text layer never sees. A shape counts when it is about
+    glyph-sized, sits within the first line's height and ends just before the
+    text starts.
+    """
+    first = fitz.Rect(para.lines[0].bbox)
+    size = max(para.size, 1.0)
+    return [
+        e for e in body
+        if e.kind != "text"
+        and e.rect.height <= 1.6 * size
+        and e.rect.width <= 2.0 * size
+        and e.rect.y0 >= first.y0 - 0.25 * size
+        and e.rect.y1 <= first.y1 + 0.25 * size
+        and e.rect.x1 <= first.x0 + 0.5
+        and first.x0 - e.rect.x1 < 4 * size
+    ]
 
 
 def liftable(elements: list[Element], para: parasvc.Paragraph) -> float:
@@ -1018,6 +1198,10 @@ def edit_paragraph(
             warnings.append(
                 "Added {0} page{1} for the text that no longer fits.".format(flow.added, "" if flow.added == 1 else "s")
             )
+        if flow.removed:
+            warnings.append(
+                "Removed {0} empty page{1} at the end.".format(flow.removed, "" if flow.removed == 1 else "s")
+            )
         # Redaction leaves MuPDF's per-page link caches stale; reopening from
         # our own bytes (object numbers unchanged) clears them for later calls.
         session.reload()
@@ -1026,6 +1210,7 @@ def edit_paragraph(
             "applied": 1,
             "pagesChanged": sorted(flow.changed),
             "pagesAdded": flow.added,
+            "pagesRemoved": flow.removed,
             "warnings": warnings,
         }
 
@@ -1081,3 +1266,77 @@ def restyle_spans(
         runs = para.runs(overrides=overrides, texts=texts)
         align = style.get("align") if style.get("align") in ("left", "center", "right", "justify") else None
         return edit_paragraph(session, pno, para.id, [runs], align=align)
+
+
+def delete_spans(session: DocumentSession, pno: int, span_ids: list[str]) -> dict | None:
+    """Delete runs and close the space they leave, as a word processor does.
+
+    Whole paragraphs are removed and everything below them on the page moves
+    up (headers, footers and backgrounds stay). Part of one paragraph (the value
+    after a bold label) is cut out of its line and the paragraph re-wraps.
+
+    Returns ``None`` when this does not apply (loose text outside paragraphs,
+    a rotated page, or parts of several paragraphs); the caller then erases
+    the runs where they are.
+    """
+    with session.lock:
+        doc = session.doc
+        if pno < 0 or pno >= doc.page_count or doc[pno].rotation:
+            return None
+        index = textsvc.build_index(session, pno)
+        wanted = {sid for sid in span_ids if sid in index.spans}
+        if not wanted:
+            return None
+        touched = [p for p in parasvc.build(index, doc[pno]) if wanted & set(p.span_ids)]
+        if not touched or not wanted <= {sid for p in touched for sid in p.span_ids}:
+            return None
+        whole = [p for p in touched if set(p.span_ids) <= wanted]
+        if len(whole) < len(touched):
+            if len(touched) > 1:
+                return None
+            para = touched[0]
+            runs = para.runs(drop=wanted)
+            return edit_paragraph(session, pno, para.id, [runs] if runs else [])
+
+        # Bottom first: removing a paragraph only moves what is below it, so
+        # the ones above are still where they were when they are found again.
+        targets = [
+            (fitz.Rect(p.bbox), p.plain_text())
+            for p in sorted(whole, key=lambda p: p.bbox.y0, reverse=True)
+        ]
+        start = session.history_size
+        results: list[dict] = []
+        try:
+            for box, text in targets:
+                index = textsvc.build_index(session, pno)
+                para = next(
+                    (
+                        p for p in parasvc.build(index, session.doc[pno])
+                        if p.plain_text() == text and _same_box(p.bbox, box)
+                    ),
+                    None,
+                )
+                if para is None:
+                    raise DocumentError("This text has changed. Reload the page and try again.")
+                results.append(edit_paragraph(session, pno, para.id, []))
+        except Exception:
+            if session.history_size > start:
+                session.squash_history(start)
+                session.rollback()
+            raise
+        session.squash_history(start)
+
+        warnings: list[str] = []
+        for result in results:
+            warnings += [w for w in result["warnings"] if w not in warnings]
+        return {
+            "applied": len(results),
+            "pagesChanged": sorted({p for r in results for p in r["pagesChanged"]}),
+            "pagesAdded": 0,
+            "pagesRemoved": sum(r.get("pagesRemoved", 0) for r in results),
+            "warnings": warnings,
+        }
+
+
+def _same_box(a: fitz.Rect, b: fitz.Rect, tolerance: float = 1.0) -> bool:
+    return all(abs(x - y) <= tolerance for x, y in zip(a, b))

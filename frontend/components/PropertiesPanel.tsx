@@ -60,8 +60,10 @@ function TextProperties() {
   const selectedSpanIds = useEditor((s) => s.selectedSpanIds);
   const layout = useEditor((s) => s.layouts[currentPage]);
   const fonts = useEditor((s) => s.fonts);
-  const applyEdits = useEditor((s) => s.applyEdits);
   const restyleText = useEditor((s) => s.restyleText);
+  const deleteText = useEditor((s) => s.deleteText);
+  // Like a word processor: the text below moves up into the space left behind.
+  const [closeGap, setCloseGap] = useState(true);
 
   const spans = useMemo(
     () => (layout?.spans ?? []).filter((span) => selectedSpanIds.includes(span.id)),
@@ -91,7 +93,7 @@ function TextProperties() {
   }
 
   async function remove() {
-    await applyEdits([{ page: currentPage, action: "delete", spanIds: selectedSpanIds }]);
+    await deleteText(currentPage, selectedSpanIds, closeGap);
   }
 
   const align = value("align", "left");
@@ -253,10 +255,21 @@ function TextProperties() {
         </div>
       </Section>
 
-      <div className="p-3">
+      <div className="space-y-2 p-3">
         <button type="button" className="btn-danger w-full" onClick={() => void remove()}>
           <Icon.Trash size={15} /> Delete text
         </button>
+        <label
+          className="flex cursor-pointer items-center gap-2 text-2xs text-chrome-300"
+          title="Content below moves up, from the next page too when this page had run full. Off: the space stays empty."
+        >
+          <input
+            type="checkbox"
+            checked={closeGap}
+            onChange={(event) => setCloseGap(event.target.checked)}
+          />
+          Move the text below up
+        </label>
       </div>
     </>
   );
