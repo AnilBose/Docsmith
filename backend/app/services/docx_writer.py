@@ -51,6 +51,9 @@ _BASELINE = 0.8
 _EMU = 12700                       # EMUs per point
 _MIN_COVERAGE = 0.97               # share of the page's text the model must hold
 _RENDER_ZOOM = 4.0                 # pictures and complex art, as 288 dpi PNG
+# A page whose last line leaves more than this share of the page empty ended
+# on purpose (a title page, the end of a chapter) and keeps a hard page break.
+_NATURAL_SLACK = 0.35
 
 _ALIGN = {
     "left": WD_ALIGN_PARAGRAPH.LEFT,
@@ -1065,23 +1068,102 @@ class _Writer:
 
     # -------------------------------------------------------------- document
     def build(self) -> bytes:
-        for model in self.models:
+        for pno, model in enumerate(self.models):
             cursor = self.top
-            anchor = None
+            # A page that ran full continues by Word's own pagination, so text
+            # deleted later lets what follows move up; a page that ended early
+            # on purpose keeps a hard page break.
+            natural = pno > 0 and self._natural(pno - 1)
+            chain = self._chain(pno) if natural else 0
+            placed: list[tuple] = []
             for no, block in enumerate(model.blocks):
-                paragraph, cursor = self._block(block, cursor, page_break=(no == 0 and model is not self.models[0]))
-                if anchor is None:
-                    anchor = (paragraph, block)
+                origin = cursor
+                # Word ignores space above a paragraph that pagination puts at
+                # the top of a page; give it the space its kind of paragraph
+                # has elsewhere, which it shows once text above is deleted
+                # and it moves up into the page before.
+                flow_gap = self._flow_gap(block) if natural and no == 0 else None
+                paragraph, cursor, top = self._block(
+                    block, cursor, page_break=(no == 0 and pno > 0 and not natural),
+                    keep_next=no < chain - 1, keep_lines=no < chain, before=flow_gap,
+                )
+                # Word measures "relative to paragraph" from where the
+                # paragraph's space above begins, not from its first line.
+                placed.append((paragraph, top, origin))
             if not model.blocks:
-                paragraph = self._empty(page_break=model is not self.models[0])
-                anchor = (paragraph, None)
-            if anchor is not None and model.art:
-                self._art(anchor[0], model)
+                placed.append((self._empty(page_break=pno > 0), self.top, self.top))
+            if model.art:
+                self._art(placed, model)
         self._background()
         self._default_font()
         out = io.BytesIO()
         self.doc.save(out)
         return out.getvalue()
+
+    def _body(self, block: Block) -> tuple[float, float]:
+        """Top and bottom of a block's lines, as Word lays them out."""
+        top = block.baseline - _BASELINE * block.pitch
+        return top, top + block.pitch * block.lines
+
+    def _natural(self, pno: int) -> bool:
+        """Whether page ``pno`` ended because it was full (not on purpose)."""
+        blocks = self.models[pno].blocks
+        if not blocks:
+            return False
+        height = self.models[pno].height
+        if len(blocks) > 1:
+            top, _bottom = self._body(blocks[-1])
+            if top >= height * 0.88 and top - self._body(blocks[-2])[1] >= 12:
+                # A footer drawn as text: it would float up with the text if
+                # the page flowed, so this page keeps its hard break.
+                return False
+        limit = self.models[pno].height - self.bottom
+        free = limit - self._body(blocks[-1])[1]
+        return free <= _NATURAL_SLACK * (limit - self.top)
+
+    def _chain(self, pno: int) -> int:
+        """How many paragraphs at the top of page ``pno`` must stay together.
+
+        The shortest run that would not fit into the space left at the end of
+        the page before: kept together ("keep with next", "keep lines
+        together"), it cannot move up when the file is opened, so Word starts
+        the page where the PDF did; delete text above it and it moves up.
+        """
+        blocks = self.models[pno].blocks
+        previous = self.models[pno - 1].blocks
+        if not blocks:
+            return 0
+        free = (self.models[pno - 1].height - self.bottom) - self._body(previous[-1])[1] if previous else 0.0
+        gaps = [self._body(b)[0] - self._body(a)[1] for a, b in zip(previous, previous[1:])]
+        needed = statistics.median(gaps) if gaps else 0.0
+        for no, block in enumerate(blocks):
+            top, bottom = self._body(block)
+            if no > 0:
+                needed += top - self._body(blocks[no - 1])[1]
+            needed += bottom - top
+            if needed > free + 0.5:
+                return no + 1
+        return len(blocks)
+
+    def _flow_gap(self, block: Block) -> float:
+        """The space above paragraphs that look like ``block``, where they
+        follow other text: a heading's usual gap, an item's usual gap."""
+        def look(b: Block):
+            piece = next((pc for seg in b.segments for pc in seg.pieces), None)
+            return (piece.face, piece.size, piece.bold, b.segments[0].marker is not None) if piece else None
+
+        mine = look(block)
+        same, every = [], []
+        for model in self.models:
+            for previous, current in zip(model.blocks, model.blocks[1:]):
+                gap = self._body(current)[0] - self._body(previous)[1]
+                if gap < 0:
+                    continue
+                every.append(gap)
+                if mine is not None and look(current) == mine:
+                    same.append(gap)
+        pool = same or every
+        return statistics.median(pool) if pool else 0.0
 
     def _empty(self, page_break: bool):
         p = OxmlElement("w:p")
@@ -1092,11 +1174,17 @@ class _Writer:
         return p
 
     # ---------------------------------------------------------------- blocks
-    def _block(self, block: Block, cursor: float, page_break: bool):
+    def _block(self, block: Block, cursor: float, page_break: bool, keep_next: bool = False, keep_lines: bool = False,
+               before: float | None = None):
         top = block.baseline - _BASELINE * block.pitch
-        before = max(0, _twips(top - cursor))
+        at_page_top = before is not None
+        before = max(0, _twips(before if at_page_top else top - cursor))
         p = OxmlElement("w:p")
         ppr = _set(p, "w:pPr")
+        if keep_next:
+            _set(ppr, "w:keepNext")
+        if keep_lines:
+            _set(ppr, "w:keepLines")
         if page_break:
             _set(ppr, "w:pageBreakBefore")
         _set(ppr, "w:widowControl", **{"w:val": "0"})
@@ -1143,8 +1231,9 @@ class _Writer:
                 self._tab(p)
             self._pieces(p, seg.pieces)
         self.body.insert(len(self.body) - 1, p)
-        actual_top = cursor + before / 20.0
-        return p, actual_top + block.pitch * block.lines
+        # At the top of a page Word ignores the space above: the line starts at the margin.
+        actual_top = cursor if at_page_top else cursor + before / 20.0
+        return p, actual_top + block.pitch * block.lines, actual_top
 
     def _text_right(self) -> float:
         """The right edge of the text column: where right-aligned dates end."""
@@ -1198,15 +1287,22 @@ class _Writer:
         p.append(r)
 
     # ------------------------------------------------------------ shapes, art
-    def _art(self, paragraph, model: PageModel) -> None:
-        """Shapes and pictures, placed on the page behind the text."""
-        for no, art in enumerate(model.art):
+    def _art(self, placed: list[tuple], model: PageModel) -> None:
+        """Shapes and pictures behind the text, each anchored to the paragraph
+        it sits under (a heading's rule, a box behind a section), so it moves
+        with the text when an edit moves the paragraph."""
+        for art in model.art:
+            paragraph, _top, origin = placed[0]
+            for candidate, candidate_top, candidate_origin in placed:
+                if candidate_top <= art.rect.y0 + 0.5:
+                    paragraph, origin = candidate, candidate_origin
+            offset = art.rect.y0 - origin
             if art.kind == "fill":
-                self._shape(paragraph, art)
+                self._shape(paragraph, art, offset)
             elif art.png:
-                self._picture(paragraph, art)
+                self._picture(paragraph, art, offset)
 
-    def _anchor(self, rect: fitz.Rect, name: str, graphic: str) -> str:
+    def _anchor(self, rect: fitz.Rect, name: str, graphic: str, offset: float) -> str:
         self._image_no += 1
         return (
             '<w:r xmlns:w="{W}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
@@ -1218,15 +1314,15 @@ class _Writer:
             'locked="0" layoutInCell="1" allowOverlap="1">'
             '<wp:simplePos x="0" y="0"/>'
             '<wp:positionH relativeFrom="page"><wp:posOffset>{x}</wp:posOffset></wp:positionH>'
-            '<wp:positionV relativeFrom="page"><wp:posOffset>{y}</wp:posOffset></wp:positionV>'
+            '<wp:positionV relativeFrom="paragraph"><wp:posOffset>{y}</wp:posOffset></wp:positionV>'
             '<wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
             '<wp:docPr id="{id}" name="{name} {id}"/><wp:cNvGraphicFramePr/>'
             '{graphic}</wp:anchor></w:drawing></w:r>'
-        ).format(W=_W, R=_R, z=251658240 + self._image_no, x=int(rect.x0 * _EMU), y=int(rect.y0 * _EMU),
+        ).format(W=_W, R=_R, z=251658240 + self._image_no, x=int(rect.x0 * _EMU), y=int(round(offset * _EMU)),
                  cx=max(1, int(rect.width * _EMU)), cy=max(1, int(rect.height * _EMU)),
                  id=self._image_no, name=name, graphic=graphic)
 
-    def _shape(self, paragraph, art: Art) -> None:
+    def _shape(self, paragraph, art: Art, offset: float) -> None:
         rect = art.rect
         graphic = (
             '<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">'
@@ -1234,9 +1330,9 @@ class _Writer:
             '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="{color}"/></a:solidFill>'
             '<a:ln><a:noFill/></a:ln></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>'
         ).format(cx=max(1, int(rect.width * _EMU)), cy=max(1, int(rect.height * _EMU)), color=art.color or "000000")
-        self._insert(paragraph, self._anchor(rect, "Shape", graphic))
+        self._insert(paragraph, self._anchor(rect, "Shape", graphic, offset))
 
-    def _picture(self, paragraph, art: Art) -> None:
+    def _picture(self, paragraph, art: Art, offset: float) -> None:
         from docx.opc.part import Part
         from docx.opc.packuri import PackURI
 
@@ -1251,7 +1347,7 @@ class _Writer:
             '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
             '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>'
         ).format(rid=rid, cx=max(1, int(rect.width * _EMU)), cy=max(1, int(rect.height * _EMU)))
-        self._insert(paragraph, self._anchor(rect, "Picture", graphic))
+        self._insert(paragraph, self._anchor(rect, "Picture", graphic, offset))
 
     def _insert(self, paragraph, xml: str) -> None:
         from lxml import etree

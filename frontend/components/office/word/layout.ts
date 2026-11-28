@@ -346,54 +346,85 @@ function layoutPass(view: EditorView, options: WordPagesOptions): void {
   });
 
   // Pagination, as in Word: a paragraph that starts a page moves to the next
-  // one; one that runs past the bottom margin keeps the lines that fit and
-  // continues on the next page (or moves whole when none fit).
+  // one; paragraphs kept together ("keep with next", "keep lines together")
+  // move as one when they do not fit; any other paragraph that runs past the
+  // bottom margin keeps the lines that fit and continues on the next page.
+  // Space above a paragraph that pagination puts at the top of a page is
+  // dropped, as Word drops it.
   const P = page.heightPt * PX;
   const body = (page.heightPt - page.marginTopPt - page.marginBottomPt) * PX;
   const top0 = view.dom.getBoundingClientRect().top;
   const old = state.pushes;
-  const pushes: number[] = [];
-  const splits: (Split | null)[] = [];
-  const tops: number[] = [];
+
+  // Measure every block as laid out without this pass's pushes and splits.
+  const measured: { original: number; height: number; layout: WordLayout | null; dom: HTMLElement }[] = [];
   let oldSum = 0;
-  let newSum = 0;
-  let prevBottom = 0;
-  let pending = false; // a split moved and must be measured again
   blocks.forEach(({ node, dom }, i) => {
     const rect = dom.getBoundingClientRect();
     oldSum += old[i] ?? 0;
     const oldSplit = state.splits[i] ?? null;
-    // The box as laid out: its rectangle includes the baseline nudge, and its
-    // height any gap a split put inside it.
+    // The rectangle includes the baseline nudge, and any gap a split put inside.
     const original = rect.top - top0 - oldSum - (state.shifts[i] ?? 0);
     const height = rect.height - (oldSplit?.height ?? 0);
     oldSum += oldSplit?.height ?? 0;
+    measured.push({ original, height, layout: layoutOf(node), dom });
+  });
+  const linePx = (m: (typeof measured)[number]) => (m.layout && m.layout.line > 0 ? m.layout.line * PX : m.height);
+  /** What must fit below a block's top for it to start where it is. */
+  const kept = (i: number): number => {
+    const first = measured[i];
+    let need = first.height;
+    let k = i;
+    while (measured[k].layout?.keepNext && k + 1 < measured.length) {
+      k += 1;
+      const next = measured[k];
+      need += (next.layout?.before ?? 0) * PX + (next.layout?.keepLines ? next.height : Math.min(next.height, linePx(next)));
+    }
+    return need;
+  };
+
+  const pushes: number[] = [];
+  const splits: (Split | null)[] = [];
+  const tops: number[] = [];
+  const atTop: boolean[] = [];
+  let newSum = 0;
+  let prevBottom = 0;
+  let pending = false; // a split moved and must be measured again
+  measured.forEach((m, i) => {
+    const { original, height, layout, dom } = m;
+    const oldSplit = state.splits[i] ?? null;
     let top = original + newSum;
-    const layout = layoutOf(node);
     const beforePx = (layout?.before ?? 0) * PX;
-    const linePx = layout && layout.line > 0 ? layout.line * PX : 0;
+    const line = layout && layout.line > 0 ? layout.line * PX : 0;
     let push = 0;
     let split: Split | null = null;
+    let flowedToTop = false;
     const pageNo = Math.floor(top / P);
     const pageEnd = pageNo * P + body;
+    const nearTop = top - (pageNo * P + beforePx) <= 1;
     if (layout?.pageBreak && i > 0) {
       const target = (Math.floor(Math.max(0, prevBottom - 1) / P) + 1) * P + beforePx;
       push = Math.max(0, target - top);
-    } else if ((top > pageEnd || top + height > pageEnd + 1) && top - (pageNo * P + beforePx) > 1 && height < body) {
-      const lines = linePx ? Math.round(height / linePx) : 1;
-      const fit = linePx && top <= pageEnd ? Math.floor((pageEnd + 1 - top) / linePx) : 0;
-      if (lines > 1 && fit >= 1 && fit < lines) {
-        const gap = (pageNo + 1) * P - (top + fit * linePx);
-        const pos = oldSplit ? oldSplit.pos : lineStart(view, dom, fit, linePx, state.shifts[i] ?? 0);
+    } else if (!nearTop && (layout?.keepNext || layout?.keepLines) && top + kept(i) > pageEnd + 1 && kept(i) < body) {
+      push = (pageNo + 1) * P - top;
+      flowedToTop = true;
+    } else if ((top > pageEnd || top + height > pageEnd + 1) && !nearTop && height < body) {
+      const lines = line ? Math.round(height / line) : 1;
+      const fit = line && top <= pageEnd ? Math.floor((pageEnd + 1 - top) / line) : 0;
+      if (lines > 1 && fit >= 1 && fit < lines && !layout?.keepLines) {
+        const gap = (pageNo + 1) * P - (top + fit * line);
+        const pos = oldSplit ? oldSplit.pos : lineStart(view, dom, fit, line, state.shifts[i] ?? 0);
         if (pos !== null) {
           split = { pos, height: gap };
           if (!oldSplit) pending = true; // measured with no split in place; check again once it is
         } else {
           push = (pageNo + 1) * P - top;
+          flowedToTop = true;
         }
       } else {
         // Moved by pagination, the paragraph starts at the top of the next page.
         push = (pageNo + 1) * P - top;
+        flowedToTop = true;
       }
     }
     newSum += push + (split?.height ?? 0);
@@ -401,6 +432,7 @@ function layoutPass(view: EditorView, options: WordPagesOptions): void {
     pushes.push(push);
     splits.push(split);
     tops.push(top);
+    atTop.push(flowedToTop);
     prevBottom = top + height + (split?.height ?? 0);
   });
 
@@ -420,12 +452,15 @@ function layoutPass(view: EditorView, options: WordPagesOptions): void {
   const anchors: PlacedAnchor[] = [];
   blocks.forEach(({ node }, i) => {
     const pageNo = Math.max(0, Math.floor(tops[i] / P));
+    // Word measures "relative to paragraph" from where the paragraph's space
+    // above begins (no space when pagination put it at the top of a page).
+    const before = atTop[i] ? 0 : (layoutOf(node)?.before ?? 0) * PX;
     node.descendants((child) => {
       if (child.type.name === "wordAnchor" && child.attrs.data) {
         anchors.push({
           ...(child.attrs.data as WordAnchor),
           page: pageNo,
-          paragraphTop: page.marginTopPt + (tops[i] - pageNo * P) / PX,
+          paragraphTop: page.marginTopPt + (tops[i] - before - pageNo * P) / PX,
         });
       }
     });

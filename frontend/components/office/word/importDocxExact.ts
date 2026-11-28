@@ -31,6 +31,10 @@ export interface WordLayout {
   first: number; // first-line offset; negative = hanging
   tabs: WordTabStop[];
   pageBreak: boolean;
+  /** Stay on the same page as the next paragraph (Word's "keep with next"). */
+  keepNext?: boolean;
+  /** Never split across pages (Word's "keep lines together"). */
+  keepLines?: boolean;
 }
 
 /** A rule, box or picture placed on the page. */
@@ -116,6 +120,12 @@ function paraLayout(ppr: Element | null, base: WordLayout & { align: string; exa
     switch (el.localName) {
       case "pageBreakBefore":
         p.pageBreak = on(el);
+        break;
+      case "keepNext":
+        p.keepNext = on(el);
+        break;
+      case "keepLines":
+        p.keepLines = on(el);
         break;
       case "spacing": {
         if (attr(el, "before") !== null) p.before = twips(attr(el, "before"));
@@ -381,6 +391,8 @@ export async function importDocxExact(bytes: ArrayBuffer): Promise<ExactImport |
       const layout: WordLayout = {
         before: p.before, after: p.after, line: p.line, left: p.left, right: p.right, first: p.first,
         tabs: p.tabs, pageBreak: p.pageBreak,
+        ...(p.keepNext ? { keepNext: true } : {}),
+        ...(p.keepLines ? { keepLines: true } : {}),
       };
       const align = p.align !== "left" ? ` style="text-align: ${p.align}"` : "";
       html += `<p data-word-layout="${esc(JSON.stringify(layout))}"${align}>${reader.inline(el, null)}</p>`;

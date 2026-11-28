@@ -240,6 +240,48 @@ def main() -> int:
             z.writestr(item.filename, table if item.filename == "word/document.xml" else package.read(item.filename))
     check("a table is not drawn here", docx_render.to_pdf(out.getvalue()) is None)
 
+    print("\n[6] A page that ran full flows: deleted text lets the next page move up")
+    doc = fitz.open()
+    font = fitz.Font(fontfile=REGULAR)
+    for number, (title, count) in enumerate((("FIRST", 44), ("SECOND", 6))):
+        page = doc.new_page(width=595, height=842)
+        page.insert_font(fontname="R", fontfile=REGULAR)
+        page.insert_font(fontname="B", fontfile=BOLD)
+        page.insert_text((40, 50), title, fontname="B", fontsize=13)
+        y = 72.0
+        for n in range(count):
+            page.insert_text((40, y), "{0} item {1:02d}: the quick brown fox jumps over the lazy dog".format(title, n),
+                             fontname="R", fontsize=10.5)
+            y += 16
+    session = store.open(doc.tobytes(), "full.pdf")
+    data = docx_writer.to_docx(session)
+    xml = zipfile.ZipFile(io.BytesIO(data)).read("word/document.xml").decode("utf-8")
+    check("a full page ends without a hard page break", "<w:pageBreakBefore/>" not in xml)
+    check("the next page's opening is kept together", "<w:keepLines/>" in xml)
+    pdf = docx_render.to_pdf(data)
+    back = fitz.open("pdf", pdf) if pdf else None
+    check("it still opens with the same pages", back is not None and back.page_count == 2
+          and "SECOND" in back[1].get_text() and "SECOND" not in back[0].get_text())
+    # Delete five lines from page 1, as a person would in Word.
+    package = zipfile.ZipFile(io.BytesIO(data))
+    paras = re.findall(r"<w:p>.*?</w:p>|<w:p [^>]*>.*?</w:p>", xml, re.S)
+    shorter = xml
+    for para in [p for p in paras if "FIRST item 1" in "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p))][:5]:
+        shorter = shorter.replace(para, "", 1)
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for item in package.infolist():
+            z.writestr(item.filename, shorter if item.filename == "word/document.xml" else package.read(item.filename))
+    pdf = docx_render.to_pdf(out.getvalue())
+    back = fitz.open("pdf", pdf) if pdf else None
+    check("after deleting text above, the next page's heading moves up", back is not None and "SECOND" in back[0].get_text(),
+          back[0].get_text()[-80:] if back else "")
+
+    # A page that ends early on purpose keeps its break.
+    session = store.open(build_pdf(), "doc.pdf")
+    xml = zipfile.ZipFile(io.BytesIO(docx_writer.to_docx(session))).read("word/document.xml").decode("utf-8")
+    check("a page that ended early keeps a hard page break", "<w:pageBreakBefore/>" in xml)
+
     print("\n" + "=" * 62)
     print("PASSED {0}   FAILED {1}".format(len(PASSES), len(FAILURES)))
     print("=" * 62)

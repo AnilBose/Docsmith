@@ -113,6 +113,8 @@ class Para:
     align: str = "left"
     tabs: list[tuple[str, float]] = field(default_factory=list)
     page_break: bool = False
+    keep_next: bool = False
+    keep_lines: bool = False
 
 
 class Package:
@@ -222,6 +224,10 @@ def _para_props(ppr, para: Para) -> None:
         name = _local(child)
         if name == "pageBreakBefore":
             para.page_break = _on(child)
+        elif name == "keepNext":
+            para.keep_next = _on(child)
+        elif name == "keepLines":
+            para.keep_lines = _on(child)
         elif name == "spacing":
             if child.get(_w("before")) is not None:
                 para.before = _twips(child.get(_w("before")))
@@ -270,7 +276,8 @@ def _paragraphs(pkg: Package) -> list[Para]:
             continue
         base = pkg.default_para
         para = Para(items=[], before=base.before, after=base.after, line=base.line, line_auto=base.line_auto,
-                    left=base.left, right=base.right, first=base.first, align=base.align, tabs=list(base.tabs))
+                    left=base.left, right=base.right, first=base.first, align=base.align, tabs=list(base.tabs),
+                    keep_next=base.keep_next, keep_lines=base.keep_lines)
         ppr = child.find("w:pPr", _NS)
         if ppr is not None and ppr.find("w:pStyle", _NS) is not None:
             raise Unsupported("paragraph style")
@@ -491,11 +498,40 @@ class Layout:
         self.y = self.top
 
     def run(self, paragraphs: list[Para]) -> None:
+        broken = [self._break(para) for para in paragraphs]
+        heights = [[self._line_height(para, pieces) for pieces in lines] for para, lines in zip(paragraphs, broken)]
+        self.flowed = False      # this page began because the last one was full
         for no, para in enumerate(paragraphs):
             if para.page_break and no > 0:
                 self.page += 1
                 self.y = self.top
-            self.paragraph(para)
+                self.flowed = False
+            elif self.y > self.top + 0.01:
+                # Keep with next / keep lines together: if what must stay on
+                # one page does not fit in what is left of this one, the
+                # paragraph starts the next page.
+                need = self._kept(paragraphs, heights, no)
+                limit = self.height - self.bottom
+                if need is not None and self.y + need > limit + 0.01 and need <= limit - self.top:
+                    self.page += 1
+                    self.y = self.top
+                    self.flowed = True
+            self.paragraph(para, broken[no], heights[no])
+
+    def _kept(self, paragraphs: list[Para], heights: list[list[float]], no: int) -> float | None:
+        """Height that has to fit on the page for paragraph ``no`` to start here."""
+        para = paragraphs[no]
+        if not (para.keep_next or para.keep_lines):
+            return None
+        need = para.before + (sum(heights[no]) if para.keep_lines or para.keep_next else heights[no][0])
+        k = no
+        while paragraphs[k].keep_next and k + 1 < len(paragraphs):
+            k += 1
+            nxt = paragraphs[k]
+            need += nxt.before + (sum(heights[k]) if nxt.keep_lines else (heights[k][0] if heights[k] else 0))
+            if not nxt.keep_next:
+                break
+        return need
 
     def _line_height(self, para: Para, pieces: list[Glyphs]) -> float:
         if para.line is not None:
@@ -505,23 +541,35 @@ class Layout:
         natural = (font.ascender - font.descender) * size
         return natural * max(para.line_auto, 0.5)
 
-    def paragraph(self, para: Para) -> None:
-        top = self.y + para.before
-        lines = self._break(para)
+    def paragraph(self, para: Para, lines: list[list[Glyphs]], heights: list[float]) -> None:
+        # Word ignores the space above a paragraph that pagination put at the
+        # top of a page (not one after a page break).
+        at_top = self.flowed and self.y <= self.top + 0.01
+        before = 0.0 if at_top else para.before
+        origin = (self.page, self.y if not at_top else self.top)
+        top = self.y + before
         first_top = None
+        if para.keep_lines and top + sum(heights) > self.height - self.bottom + 0.01 and top > self.top + 0.01:
+            self.page += 1
+            self.flowed = True
+            top = self.top
+            origin = (self.page, self.top)
         for no, pieces in enumerate(lines):
-            height = self._line_height(para, pieces)
+            height = heights[no]
             if top + height > self.height - self.bottom + 0.01 and top > self.top + 0.01:
                 self.page += 1
+                self.flowed = True
                 top = self.top
+                if no == 0:
+                    origin = (self.page, self.top)
             if first_top is None:
                 first_top = (self.page, top)
             self.lines.append(Line(pieces, top, height, self.page))
             top += height
         for item in para.items:
             if item.kind == "anchor":
-                page, paragraph_top = first_top if first_top else (self.page, top)
-                self.anchors.append((page, item.anchor, paragraph_top))
+                # Word measures "relative to paragraph" from where its space above begins.
+                self.anchors.append((origin[0], item.anchor, origin[1]))
         self.y = top + para.after
 
     def _break(self, para: Para) -> list[list[Glyphs]]:

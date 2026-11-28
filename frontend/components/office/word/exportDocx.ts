@@ -746,6 +746,8 @@ function exactParagraph(l: WordLayout): Mutable<IParagraphOptions> {
   };
   if (l.tabs.length) o.tabStops = l.tabs.map((t) => ({ type: TAB_KIND[t.kind], position: tw(t.pos) }));
   if (l.pageBreak) o.pageBreakBefore = true;
+  if (l.keepNext) o.keepNext = true;
+  if (l.keepLines) o.keepLines = true;
   return o;
 }
 
