@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useMemo, useState } from "react";
-import { api } from "@/lib/api";
+import { api, type MarkdownResult } from "@/lib/api";
 import { useEditor } from "@/lib/store";
 import type { PermissionFlags } from "@/lib/types";
 import { Icon } from "../Icons";
@@ -13,6 +13,7 @@ export type DialogId =
   | "cover"
   | "compress"
   | "import"
+  | "markdown"
   | "unlock"
   | null;
 
@@ -85,6 +86,7 @@ export default function DialogHost({ children }: { children: React.ReactNode }) 
       {dialog === "cover" && <CoverDialog onClose={close} />}
       {dialog === "compress" && <CompressDialog onClose={close} />}
       {dialog === "import" && <ImportDialog onClose={close} />}
+      {dialog === "markdown" && <MarkdownDialog onClose={close} />}
     </DialogContext.Provider>
   );
 }
@@ -585,6 +587,184 @@ function ImportDialog({ onClose }: { onClose: () => void }) {
       >
         Create from HTML
       </button>
+    </Modal>
+  );
+}
+
+/* ========================================================================== */
+const MARKDOWN_MAX_MB = 50;
+
+/**
+ * Any file -> Markdown. The file is read on the server in a separate, limited
+ * process and not kept; the result is shown here as text (never rendered as
+ * HTML), ready to copy or download.
+ */
+function MarkdownDialog({ onClose }: { onClose: () => void }) {
+  const doc = useEditor((s) => s.doc);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<MarkdownResult | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
+  async function convert(label: string, job: () => Promise<MarkdownResult>) {
+    setBusy(label);
+    setError(null);
+    setResult(null);
+    setCopied(false);
+    try {
+      setResult(await job());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function pick(file: File | undefined) {
+    if (!file) return;
+    if (file.size > MARKDOWN_MAX_MB * 1024 * 1024) {
+      setResult(null);
+      setError(`${file.name} is larger than ${MARKDOWN_MAX_MB} MB, the most the Markdown converter reads.`);
+      return;
+    }
+    void convert(`Converting ${file.name}…`, () => api.fileToMarkdown(file));
+  }
+
+  function download() {
+    if (!result) return;
+    const name = (result.filename || "document.md").replace(/[\\/:*?"<>|\r\n]+/g, "_");
+    const url = URL.createObjectURL(new Blob([result.markdown], { type: "text/markdown;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name.endsWith(".md") ? name : `${name}.md`;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function copy() {
+    if (!result) return;
+    try {
+      await navigator.clipboard.writeText(result.markdown);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setError("The browser did not allow copying. Select the text and copy it instead.");
+    }
+  }
+
+  const counts = result
+    ? [
+        result.stats.pages && `${result.stats.pages} page${result.stats.pages === 1 ? "" : "s"}`,
+        result.stats.slides && `${result.stats.slides} slide${result.stats.slides === 1 ? "" : "s"}`,
+        result.stats.sheets && `${result.stats.sheets} sheet${result.stats.sheets === 1 ? "" : "s"}`,
+        result.stats.tables && `${result.stats.tables} table${result.stats.tables === 1 ? "" : "s"}`,
+        `${(result.stats.words ?? 0).toLocaleString()} words`,
+      ].filter(Boolean)
+    : [];
+
+  return (
+    <Modal title="Convert to Markdown" onClose={onClose} width={760}>
+      <div
+        className={`mb-3 rounded border border-dashed p-3 transition-colors ${
+          dragging ? "border-accent bg-accent/10" : "border-chrome-600"
+        }`}
+        onDragOver={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setDragging(false);
+          pick(event.dataTransfer.files?.[0]);
+        }}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <label className={`btn-primary cursor-pointer ${busy ? "pointer-events-none opacity-50" : ""}`}>
+            Choose a file…
+            <input
+              type="file"
+              className="hidden"
+              disabled={!!busy}
+              onChange={(event) => {
+                pick(event.target.files?.[0]);
+                event.target.value = "";
+              }}
+            />
+          </label>
+          {doc && (
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={!!busy}
+              onClick={() => void convert(`Converting ${doc.filename}…`, () => api.documentToMarkdown(doc.id))}
+            >
+              Use the open PDF ({doc.filename})
+            </button>
+          )}
+          <span className="text-2xs text-chrome-400">or drop a file here</span>
+        </div>
+        <p className="mt-2 text-[10px] leading-relaxed text-chrome-400">
+          PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, HTML, RTF, CSV, text and images (text read with OCR), up
+          to {MARKDOWN_MAX_MB} MB. The file is read on this server in a separate, locked-down process and is not
+          stored; links and pictures in it are never opened.
+        </p>
+      </div>
+
+      {busy && (
+        <p className="mb-3 flex items-center gap-2 text-xs text-chrome-300">
+          <span className="h-3 w-3 animate-spin rounded-full border-2 border-chrome-500 border-t-accent" />
+          {busy}
+        </p>
+      )}
+      {error && (
+        <p className="mb-3 flex gap-2 rounded border border-danger/40 bg-danger/10 p-2.5 text-xs leading-relaxed text-chrome-200">
+          <Icon.Warning size={14} />
+          <span>{error}</span>
+        </p>
+      )}
+
+      {result && (
+        <>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-chrome-300">
+              <span className="font-semibold text-white">{result.kind}</span>
+              {counts.length > 0 && <> · {counts.join(" · ")}</>}
+            </span>
+            <span className="flex gap-1.5">
+              <button type="button" className="btn-ghost h-7" onClick={() => void copy()} disabled={!result.markdown}>
+                {copied ? "Copied" : "Copy"}
+              </button>
+              <button type="button" className="btn-primary h-7" onClick={download} disabled={!result.markdown}>
+                Download .md
+              </button>
+            </span>
+          </div>
+          {result.notes.length > 0 && (
+            <ul className="mb-2 space-y-1 rounded border border-warn/40 bg-warn/10 p-2.5 text-[11px] leading-relaxed text-chrome-300">
+              {result.notes.map((note) => (
+                <li key={note} className="flex gap-2">
+                  <Icon.Warning size={12} />
+                  <span>{note}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <textarea
+            readOnly
+            aria-label="Markdown"
+            spellCheck={false}
+            className="field h-[45vh] w-full resize-none whitespace-pre py-2 font-mono text-[11px] leading-relaxed"
+            value={result.markdown || "(no text found)"}
+          />
+        </>
+      )}
     </Modal>
   );
 }

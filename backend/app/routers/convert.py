@@ -129,6 +129,47 @@ async def text_to_pdf(
     )
 
 
+def _markdown(data: bytes, filename: str) -> dict:
+    """Run the isolated Markdown converter and map its errors to HTTP."""
+    from app.services import to_markdown as mdsvc
+
+    try:
+        return mdsvc.run_isolated(data, filename)
+    except mdsvc.Busy as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except mdsvc.Problem as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/to-markdown")
+async def file_to_markdown(file: UploadFile = File(...)):
+    """Any supported file -> Markdown (PDF, Office, OpenDocument, EPUB, HTML,
+    RTF, text, CSV, images through OCR). The file is read in a separate,
+    limited process and is not kept."""
+    from fastapi.concurrency import run_in_threadpool
+
+    from app.services import to_markdown as mdsvc
+
+    data = await file.read(mdsvc.MAX_INPUT + 1)
+    if len(data) > mdsvc.MAX_INPUT:
+        raise HTTPException(status_code=413, detail="The file is larger than {0} MB, the most the Markdown converter "
+                                                    "reads.".format(mdsvc.MAX_INPUT // mdsvc.MB))
+    return await run_in_threadpool(_markdown, data, file.filename or "file")
+
+
+@router.post("/{doc_id}/markdown")
+async def document_to_markdown(doc_id: str):
+    """The open PDF (with its current edits) -> Markdown."""
+    from fastapi.concurrency import run_in_threadpool
+
+    import fitz
+
+    session = get_session(doc_id)
+    # Written without its password (it is already open), so the converter can read it.
+    data = _guard(lambda: session.doc.tobytes(garbage=1, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE))
+    return await run_in_threadpool(_markdown, data, session.filename or "document.pdf")
+
+
 @router.get("/{doc_id}/export")
 def export(
     doc_id: str,

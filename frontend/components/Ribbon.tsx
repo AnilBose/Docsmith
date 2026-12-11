@@ -497,6 +497,10 @@ export default function Ribbon() {
           <Cmd icon={<Icon.Export size={20} />} label="HTML" disabled={!has} onClick={() => exportAs("html")} />
           <Cmd icon={<Icon.Export size={20} />} label="CSV" disabled={!has} onClick={() => openAs("csv")} />
         </Group>
+        <Group title="Markdown">
+          {/* Any file (or the open PDF) -> Markdown; works with no document open too. */}
+          <Cmd icon={<Icon.Markdown size={20} />} label="To Markdown" onClick={() => dialogs.open("markdown")} />
+        </Group>
       </>
     );
   }

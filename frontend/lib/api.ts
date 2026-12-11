@@ -17,6 +17,17 @@ import type {
   TextStyleInput,
 } from "./types";
 
+/** A file converted to Markdown. */
+export interface MarkdownResult {
+  markdown: string;
+  /** What the file turned out to be ("PDF", "Word document", ...), read from its content. */
+  kind: string;
+  /** What the person should know: OCR used, pictures left out, limits reached. */
+  notes: string[];
+  stats: Record<string, number>;
+  filename: string;
+}
+
 /** Same-origin: next.config.mjs rewrites /api to the local Python service. */
 const BASE = "";
 
@@ -429,6 +440,17 @@ export const api = {
       body: form,
     });
   },
+
+  /** Any supported file -> Markdown (read on the server in an isolated process, not kept). */
+  async fileToMarkdown(file: File): Promise<MarkdownResult> {
+    const form = new FormData();
+    form.append("file", file);
+    return request<MarkdownResult>("/api/convert/to-markdown", { method: "POST", body: form });
+  },
+
+  /** The open PDF, with its edits, -> Markdown. */
+  documentToMarkdown: (id: string) =>
+    request<MarkdownResult>(`/api/convert/${id}/markdown`, { method: "POST" }),
 
   async textToPdf(text: string): Promise<{ document: DocumentSummary }> {
     const form = new FormData();

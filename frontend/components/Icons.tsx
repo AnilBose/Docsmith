@@ -213,6 +213,13 @@ export const Icon = {
       <path d="M20 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5" />
     </Svg>
   ),
+  Markdown: (p: IconProps) => (
+    <Svg {...p}>
+      <rect x="2.5" y="5.5" width="19" height="13" rx="2" />
+      <path d="M6 15V9l2.5 3L11 9v6" />
+      <path d="M16.5 9v6M14.5 13l2 2 2-2" />
+    </Svg>
+  ),
   Spell: (p: IconProps) => (
     <Svg {...p}>
       <path d="m3 16 4.5-11L12 16" />

@@ -278,6 +278,17 @@ def main() -> int:
         )
         check("export {0}".format(fmt), ok, "{0} {1} bytes".format(status, len(blob)))
 
+    print("\n[12b] Markdown")
+    status, body, _ = call("POST", "/api/convert/{0}/markdown".format(doc_id))
+    check("the open PDF converts to Markdown", status == 200 and isinstance(body, dict)
+          and body.get("kind") == "PDF" and len(body.get("markdown", "")) > 20, "{0} {1}".format(status, str(body)[:200]))
+    status, body = upload("/api/convert/to-markdown", "notes.txt", b"Hello <b>there</b>\n# not a heading\n")
+    check("a text file converts, its markup kept as text", status == 200
+          and "\\<b\\>there\\</b\\>" in body.get("markdown", "") and "\\# not a heading" in body.get("markdown", ""),
+          "{0} {1}".format(status, str(body)[:200]))
+    status, body = upload("/api/convert/to-markdown", "old.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 512)
+    check("an old .doc is refused with advice (400)", status == 400 and "docx" in str(body), "{0} {1}".format(status, body))
+
     print("\n[13] Protect")
     status, blob, _ = call(
         "POST",

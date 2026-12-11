@@ -88,6 +88,12 @@ local server only when you convert them to PDF.
 Converting a PDF to Word, Excel or CSV opens the result straight in the
 matching editor.
 
+**To Markdown** (Convert → Markdown) turns almost any file into Markdown: PDF
+(headings, lists, tables, links, and scanned pages through OCR), Word, Excel,
+PowerPoint (with speaker notes), OpenDocument, EPUB, HTML, RTF, CSV, text and
+images (text read with OCR). It works on the open PDF or on any file you pick,
+and shows the result ready to copy or download as `.md`.
+
 ### Keyboard shortcuts
 
 | Shortcut | Action |
@@ -111,6 +117,7 @@ matching editor.
 | Python 3.11+ | everything | 3.13 tested |
 | Node.js 20.9+ | the interface | 20 tested |
 | LibreOffice | PowerPoint, `.doc`, `.xls`, `.odt` → PDF | Optional. Install it from [libreoffice.org](https://www.libreoffice.org/), or set `PDFE_SOFFICE` to the path of the `soffice` binary. |
+| Tesseract language data | Text in images and scanned PDFs → Markdown (OCR) | Optional. Only the data files are needed (the OCR engine is built into PyMuPDF): on Debian/Ubuntu `apt install tesseract-ocr-eng`, then set `TESSDATA_PREFIX` to the folder holding `eng.traineddata`. |
 
 The Word and spreadsheet editors, and conversion between them and PDF, work
 without LibreOffice.
@@ -204,6 +211,14 @@ Documents can contain sensitive material, so the defaults are conservative:
 - HTML→PDF conversion strips scripts, frames and event handlers, and doesn't
   fetch remote resources.
 - LibreOffice runs headless, with a throwaway profile and a hard timeout.
+- The Markdown converter reads each file in its own short-lived process that
+  first caps its memory, CPU time, open files and file writes, and is stopped
+  after a time limit; one conversion runs at a time. The file type comes from
+  its bytes, not its name. Zip bombs, encrypted parts, XML entity declarations
+  (XXE) and pixel-bomb images are refused before anything is unpacked; macros
+  and scripts are never run, and links and pictures are never fetched. The
+  document's text is escaped in the output, and only http(s), mailto and tel
+  links are kept.
 - Uploads are capped in size (256 MB by default), and images are guarded
   against decompression bombs.
 - Server errors are logged locally and reported to the client as a generic
@@ -262,7 +277,8 @@ start.ps1 / start.sh        one-command launchers
 |---|---|---|
 | `backend/tests/test_pipeline.py` | service layer, no server needed | 92 |
 | `backend/tests/test_paragraphs.py` | paragraph editing and reflow | 51 |
-| `backend/tests/test_api.py` | HTTP layer, against a running server | 57 |
+| `backend/tests/test_markdown.py` | any file → Markdown, and its safety rules (OCR checks need the language data) | 54–55 |
+| `backend/tests/test_api.py` | HTTP layer, against a running server | 60 |
 | `frontend/scripts/ui-smoke.mjs` | the real UI, driven in Chromium | 30 |
 
 ```bash
@@ -270,6 +286,7 @@ start.ps1 / start.sh        one-command launchers
 cd backend
 .venv/Scripts/python.exe tests/test_pipeline.py      # Unix: .venv/bin/python
 .venv/Scripts/python.exe tests/test_paragraphs.py
+.venv/Scripts/python.exe tests/test_markdown.py
 
 # HTTP layer: start the app first, then point the suite at it
 .venv/Scripts/python.exe tests/test_api.py http://127.0.0.1:3000
@@ -300,6 +317,12 @@ All settings are environment variables read by the backend.
 | `PDFE_STRIP_ACTIVE_CONTENT` | `true` | Remove JavaScript and auto-actions on open |
 | `PDFE_SOFFICE` | auto-detected | Path to the LibreOffice binary |
 | `PDFE_SCRATCH` | system temp | Directory for short-lived conversion scratch files |
+| `PDFE_MD_MAX_MB` | `50` | Largest file the Markdown converter reads |
+| `PDFE_MD_TIMEOUT` | `240` | Seconds before a Markdown conversion is stopped |
+| `PDFE_MD_MEMORY_MB` | `384` | Memory cap for each Markdown conversion process (Linux/macOS) |
+| `PDFE_MD_PARALLEL` | `1` | Markdown conversions allowed at once |
+| `PDFE_OCR_LANG` | `eng` | OCR language(s), e.g. `eng+deu` (needs that language's data) |
+| `TESSDATA_PREFIX` | none | Folder with Tesseract `*.traineddata` files, for OCR |
 
 ---
 
