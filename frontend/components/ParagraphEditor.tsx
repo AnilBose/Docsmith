@@ -192,6 +192,36 @@ export default function ParagraphEditor({
         onKeyDown={onKeyDown}
         onPaste={onPaste}
       />
+      {/* Touch screens only (hidden by CSS for a mouse): the keyboard shortcuts as buttons.
+          Pressing them keeps the caret in the paragraph, so nothing is applied by accident. */}
+      <div className="para-editor-touch" style={{ fontSize: 13 / scale, marginTop: 6 / scale, padding: 3 / scale, gap: 3 / scale }}>
+        {(
+          [
+            ["B", "Bold", () => document.execCommand("bold"), { fontWeight: 700 }],
+            ["I", "Italic", () => document.execCommand("italic"), { fontStyle: "italic" }],
+            ["U", "Underline", () => document.execCommand("underline"), { textDecoration: "underline" }],
+            ["Cancel", "Cancel the edit", cancel, {}],
+            ["Apply", "Apply the edit", commit, {}],
+          ] as [string, string, () => void, React.CSSProperties][]
+        ).map(([label, title, action, look]) => (
+          <button
+            key={label}
+            type="button"
+            title={title}
+            aria-label={title}
+            className={label === "Apply" ? "is-primary" : ""}
+            style={{ ...look, padding: `${7 / scale}px ${11 / scale}px` }}
+            onPointerDown={(event) => event.preventDefault()}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              event.stopPropagation();
+              action();
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }

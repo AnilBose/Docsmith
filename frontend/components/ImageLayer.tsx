@@ -46,6 +46,8 @@ export default function ImageLayer({ page, scale }: Props) {
     origin: Rect;
     xref: number;
     occurrence: number;
+    /** A finger (or pen) drag follows pointer events; a mouse drag keeps mouse events. */
+    touch?: boolean;
   } | null>(null);
   const [preview, setPreview] = useState<Rect | null>(null);
   const previewRef = useRef<Rect | null>(null);
@@ -111,13 +113,37 @@ export default function ImageLayer({ page, scale }: Props) {
 
   useEffect(() => {
     if (!drag) return;
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    const [move, up] = drag.touch ? (["pointermove", "pointerup"] as const) : (["mousemove", "mouseup"] as const);
+    window.addEventListener(move, onMove);
+    window.addEventListener(up, onUp);
+    if (drag.touch) window.addEventListener("pointercancel", onUp);
     return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener(move, onMove);
+      window.removeEventListener(up, onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
   }, [drag, onMove, onUp]);
+
+  // Touch drags only with the Edit Image tool: with Select, a finger on a
+  // picture (often a full-page background) still scrolls the page.
+  const touchDrag = tool === "editImage";
+
+  function startTouch(event: React.PointerEvent, image: ImageObject, handle: Handle) {
+    if (event.pointerType === "mouse" || !touchDrag) return;
+    event.stopPropagation();
+    event.preventDefault();            // no emulated mouse events after this touch
+    if (handle === "move") selectImage(image);
+    setPreview(image.bbox);
+    setDrag({
+      handle,
+      startX: event.clientX,
+      startY: event.clientY,
+      origin: image.bbox,
+      xref: image.xref,
+      occurrence: image.occurrence,
+      touch: true,
+    });
+  }
 
   if (!active || !images?.length) return null;
 
@@ -140,7 +166,9 @@ export default function ImageLayer({ page, scale }: Props) {
               top: y0 * scale,
               width: (x1 - x0) * scale,
               height: (y1 - y0) * scale,
+              touchAction: touchDrag ? "none" : undefined,
             }}
+            onPointerDown={(event) => startTouch(event, image, "move")}
             onMouseDown={(event) => {
               event.stopPropagation();
               event.preventDefault();
@@ -162,6 +190,7 @@ export default function ImageLayer({ page, scale }: Props) {
                   key={handle.id}
                   className="handle"
                   style={{ ...handle.style, cursor: handle.cursor }}
+                  onPointerDown={(event) => startTouch(event, image, handle.id)}
                   onMouseDown={(event) => {
                     event.stopPropagation();
                     event.preventDefault();

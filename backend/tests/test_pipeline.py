@@ -223,6 +223,12 @@ def main() -> int:
     check("page rotated", session.doc[0].rotation == 90, str(session.doc[0].rotation))
     pagesvc.reorder(session, [3, 2, 1, 0])
     check("reorder kept page count", session.doc.page_count == 4)
+    marks = [session.doc[i].rotation for i in range(4)]
+    pagesvc.move_page(session, 0, 3)          # to the very end (once refused by PyMuPDF)
+    check("move a page to the last place", session.doc.page_count == 4
+          and [session.doc[i].rotation for i in range(4)] == marks[1:] + marks[:1], str(marks))
+    pagesvc.move_page(session, 3, 0)          # and back to the front
+    check("move a page to the first place", [session.doc[i].rotation for i in range(4)] == marks)
     pagesvc.delete_pages(session, [3])
     check("page deleted", session.doc.page_count == 3, str(session.doc.page_count))
 

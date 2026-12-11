@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
+import { isMobile } from "@/lib/mobile";
 import { useEditor, type SidebarTab } from "@/lib/store";
 import type { Annotation } from "@/lib/types";
 import { Icon } from "./Icons";
@@ -19,11 +20,15 @@ export default function Sidebar() {
   const open = useEditor((s) => s.sidebarOpen);
   const tab = useEditor((s) => s.sidebarTab);
   const setTab = useEditor((s) => s.setSidebarTab);
+  const toggleSidebar = useEditor((s) => s.toggleSidebar);
 
   if (!open) return null;
 
+  // On a phone the panel slides over the page (with a dimmed backdrop to close it).
   return (
-    <aside className="flex w-[292px] shrink-0 flex-col border-r border-chrome-800 bg-chrome-900">
+    <>
+    <div className="fixed inset-0 z-30 bg-black/50 md:hidden" onClick={() => toggleSidebar(false)} aria-hidden />
+    <aside className="flex w-[292px] shrink-0 flex-col border-r border-chrome-800 bg-chrome-900 max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[86vw] max-md:max-w-[340px] max-md:shadow-panel">
       <div className="flex shrink-0 border-b border-chrome-800">
         {TABS.map((item) => (
           <button
@@ -40,6 +45,15 @@ export default function Sidebar() {
             {item.icon}
           </button>
         ))}
+        <button
+          type="button"
+          title="Close"
+          aria-label="Close the panel"
+          className="flex h-9 w-10 shrink-0 items-center justify-center text-chrome-400 md:hidden"
+          onClick={() => toggleSidebar(false)}
+        >
+          <Icon.Close size={16} />
+        </button>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
@@ -51,6 +65,7 @@ export default function Sidebar() {
         {tab === "redact" && <RedactPanel />}
       </div>
     </aside>
+    </>
   );
 }
 
@@ -96,7 +111,27 @@ function Thumbnails() {
     } else {
       setSelectedPages([index]);
       setPage(index);
+      if (isMobile()) useEditor.getState().toggleSidebar(false);
     }
+  }
+
+  /** Touch: add or remove a page from the selection (Ctrl+click on a computer). */
+  function toggleOne(index: number) {
+    setSelectedPages(
+      selectedPages.includes(index) ? selectedPages.filter((p) => p !== index) : [...selectedPages, index],
+    );
+  }
+
+  /** Touch: move a page one place (drag and drop on a computer). */
+  async function shift(index: number, by: -1 | 1) {
+    if (!doc) return;
+    const to = index + by;
+    if (to < 0 || to >= doc.pageCount) return;
+    await run("Moving page", async () => {
+      const result = await api.movePage(doc.id, index, to);
+      setDocument(result.document);
+      setSelectedPages(selectedPages.includes(index) ? [to] : selectedPages);
+    });
   }
 
   return (
@@ -155,6 +190,43 @@ function Thumbnails() {
               <span className="mt-1 block text-center text-2xs text-chrome-400">
                 {page.number}
                 {page.rotation ? ` · ${page.rotation}°` : ""}
+              </span>
+              {/* Phone controls: select several pages, move a page. */}
+              <span className="mt-1 flex items-center justify-between gap-1 md:hidden">
+                <span
+                  role="button"
+                  aria-label={`Move page ${page.number} earlier`}
+                  className={`grid h-7 w-7 place-items-center rounded bg-chrome-800 text-chrome-200 ${page.index === 0 ? "opacity-30" : ""}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void shift(page.index, -1);
+                  }}
+                >
+                  ‹
+                </span>
+                <span
+                  role="checkbox"
+                  aria-checked={isSelected}
+                  aria-label={`Select page ${page.number}`}
+                  className={`grid h-7 flex-1 place-items-center rounded text-2xs ${isSelected ? "bg-accent text-white" : "bg-chrome-800 text-chrome-300"}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    toggleOne(page.index);
+                  }}
+                >
+                  {isSelected ? "Selected" : "Select"}
+                </span>
+                <span
+                  role="button"
+                  aria-label={`Move page ${page.number} later`}
+                  className={`grid h-7 w-7 place-items-center rounded bg-chrome-800 text-chrome-200 ${page.index === doc.pageCount - 1 ? "opacity-30" : ""}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void shift(page.index, 1);
+                  }}
+                >
+                  ›
+                </span>
               </span>
             </button>
           );
@@ -336,7 +408,7 @@ function CommentsPanel() {
             </button>
             <button
               type="button"
-              className="ml-auto text-chrome-500 opacity-0 transition-opacity hover:text-danger group-hover:opacity-100"
+              className="ml-auto text-chrome-500 opacity-0 transition-opacity hover:text-danger group-hover:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100"
               onClick={() => void remove(annotation)}
               title="Delete"
             >

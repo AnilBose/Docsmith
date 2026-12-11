@@ -126,6 +126,80 @@ export default function PageView({ pdf, page, width, height, scale, visible }: P
     ]);
   }
 
+  /* Touch and pen: the same box, drawn with a finger. Mouse input keeps the
+     handlers above; a second finger cancels the box (it pinches or pans). With
+     the highlight / underline / strike-through tools a finger marks the text
+     under the box (a phone cannot select text on the page image). */
+  const fingers = useRef(new Set<number>());
+
+  function onPointerDown(event: React.PointerEvent) {
+    if (event.pointerType === "mouse") return;
+    fingers.current.add(event.pointerId);
+    if (fingers.current.size > 1) {
+      marqueeStart.current = null;
+      setMarquee(null);
+      return;
+    }
+    if (!marqueeActive && !markupTool) return;
+    event.preventDefault();             // no emulated mouse events after this touch
+    setPage(page);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);   // keep the drag if the finger leaves the page
+    } catch {
+      /* the pointer is already gone; the box still follows the moves that arrive */
+    }
+    const point = toPageSpace(event);
+    marqueeStart.current = point;
+    setMarquee([point.x, point.y, point.x, point.y]);
+  }
+
+  function onPointerMove(event: React.PointerEvent) {
+    if (event.pointerType === "mouse") return;
+    onMouseMove(event);
+  }
+
+  function onPointerEnd(event: React.PointerEvent, cancelled: boolean) {
+    if (event.pointerType === "mouse") return;
+    fingers.current.delete(event.pointerId);
+    if (!marqueeStart.current) return;
+    if (cancelled) {
+      marqueeStart.current = null;
+      setMarquee(null);
+      return;
+    }
+    if (markupTool) {
+      const box = marquee;
+      marqueeStart.current = null;
+      setMarquee(null);
+      if (box && box[2] - box[0] >= 4 && box[3] - box[1] >= 2) void applyBoxMarkup(box);
+      return;
+    }
+    void onMouseUp();
+  }
+
+  /** Touch: highlight, underline or strike through the text under a box. */
+  async function applyBoxMarkup(box: Rect) {
+    if (!doc) return;
+    const kind = tool === "highlight" ? "highlight" : tool === "underline" ? "underline" : "strikeout";
+    await run("Adding markup", async () => {
+      const layout = await loadLayout(page);
+      const rects = (layout?.spans ?? []).flatMap((span) => {
+        const [x0, y0, x1, y1] = span.bbox;
+        // Lines mostly inside the box, cut to its left and right edges.
+        if (Math.min(y1, box[3]) - Math.max(y0, box[1]) < (y1 - y0) * 0.5) return [];
+        const left = Math.max(x0, box[0]);
+        const right = Math.min(x1, box[2]);
+        return right - left > 1 ? [[left, y0, right, y1] as Rect] : [];
+      });
+      if (!rects.length) {
+        notify("info", "There is no text in that area. Drag over the words to mark.");
+        return;
+      }
+      const result = await api.addMarkup(doc.id, page, kind, rects);
+      setDocument(result.document);
+    });
+  }
+
   async function onMouseUp() {
     const box = marquee;
     marqueeStart.current = null;
@@ -213,6 +287,7 @@ export default function PageView({ pdf, page, width, height, scale, visible }: P
 
   const markupTool = tool === "highlight" || tool === "underline" || tool === "strikeout";
 
+
   /* -------------------------------------------------------------- overlays */
   const pageMatches = searchMatches
     .map((match, index) => ({ match, index }))
@@ -225,10 +300,14 @@ export default function PageView({ pdf, page, width, height, scale, visible }: P
       ref={wrapperRef}
       data-page={page}
       className="relative bg-white page-shadow"
-      style={{ width: width * scale, height: height * scale }}
+      style={{ width: width * scale, height: height * scale, touchAction: marqueeActive || markupTool ? "none" : undefined }}
       onMouseDown={onMouseDown}
       onMouseMove={onMouseMove}
       onMouseUp={() => void onMouseUp()}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={(event) => onPointerEnd(event, false)}
+      onPointerCancel={(event) => onPointerEnd(event, true)}
       onMouseUpCapture={markupTool ? () => void applySelectionMarkup() : undefined}
     >
       <canvas ref={canvasRef} className="block h-full w-full" />

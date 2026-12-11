@@ -18,11 +18,21 @@ export default function PropertiesPanel() {
   const open = useEditor((s) => s.propertiesOpen);
   const selectedSpanIds = useEditor((s) => s.selectedSpanIds);
   const selectedImage = useEditor((s) => s.selectedImage);
+  const setOpen = useEditor((s) => s.setPropertiesOpen);
 
   if (!open) return null;
 
+  // On a phone this is a sheet over the bottom of the page, closed with its bar.
   return (
-    <aside className="flex w-[268px] shrink-0 flex-col overflow-y-auto border-l border-chrome-800 bg-chrome-900">
+    <aside className="flex w-[268px] shrink-0 flex-col overflow-y-auto border-l border-chrome-800 bg-chrome-900 max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:z-40 max-md:max-h-[55dvh] max-md:w-full max-md:rounded-t-xl max-md:border-l-0 max-md:border-t max-md:pb-[env(safe-area-inset-bottom)] max-md:shadow-panel">
+      <div className="sticky top-0 z-10 flex shrink-0 items-center justify-between border-b border-chrome-800 bg-chrome-900 px-3 py-1.5 md:hidden">
+        <span className="text-2xs uppercase tracking-wider text-chrome-400">
+          {selectedSpanIds.length > 0 ? "Text" : selectedImage ? "Image" : "Document"}
+        </span>
+        <button type="button" className="tool-btn" aria-label="Close the properties" onClick={() => setOpen(false)}>
+          <Icon.Close size={16} />
+        </button>
+      </div>
       {selectedSpanIds.length > 0 ? (
         <TextProperties />
       ) : selectedImage ? (

@@ -39,11 +39,11 @@ function Modal({
 }) {
   return (
     <div
-      className="fixed inset-0 z-50 grid animate-fade-in place-items-center bg-black/55 p-6"
+      className="fixed inset-0 z-50 grid animate-fade-in place-items-center bg-black/55 p-6 max-md:p-2"
       onMouseDown={onClose}
     >
       <div
-        className="animate-slide-up rounded-lg border border-chrome-700 bg-chrome-850 shadow-panel"
+        className="animate-slide-up rounded-lg border border-chrome-700 bg-chrome-850 shadow-panel max-md:!w-[calc(100vw-1rem)]"
         style={{ width }}
         onMouseDown={(event) => event.stopPropagation()}
       >
@@ -53,7 +53,7 @@ function Modal({
             <Icon.Close size={16} />
           </button>
         </div>
-        <div className="max-h-[70vh] overflow-y-auto p-4">{children}</div>
+        <div className="max-h-[70vh] overflow-y-auto p-4 max-md:max-h-[80dvh] max-md:p-3">{children}</div>
       </div>
     </div>
   );

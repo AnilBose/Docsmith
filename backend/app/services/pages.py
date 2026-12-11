@@ -159,7 +159,10 @@ def move_page(session: DocumentSession, source: int, destination: int) -> dict:
         _validate([source], doc.page_count)
         destination = max(0, min(destination, doc.page_count - 1))
         session.checkpoint()
-        doc.move_page(source, destination + 1 if destination > source else destination)
+        # PyMuPDF inserts before ``to``; moving to the very end is ``-1`` (a
+        # page number past the last one is refused).
+        to = destination + 1 if destination > source else destination
+        doc.move_page(source, -1 if to >= doc.page_count else to)
         session.invalidate_cache()
         return {"pageCount": doc.page_count}
 

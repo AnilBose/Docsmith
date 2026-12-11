@@ -60,7 +60,7 @@ export default function Toolbar() {
   }
 
   return (
-    <div className="flex h-10 shrink-0 items-center gap-1 border-b border-chrome-800 bg-chrome-850 px-2">
+    <div className="flex h-10 shrink-0 items-center gap-1 border-b border-chrome-800 bg-chrome-850 px-2 max-md:overflow-x-auto max-md:[&>*]:shrink-0">
       <button
         type="button"
         className={`tool-btn ${sidebarOpen ? "tool-btn-active" : ""}`}

@@ -20,7 +20,7 @@ const TABS = [
 
 function Group({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <div className="flex h-full flex-col items-center border-r border-chrome-800 px-2 pb-0.5">
+    <div className="flex h-full flex-col items-center border-r border-chrome-800 px-2 pb-0.5 max-md:shrink-0">
       <div className="flex flex-1 items-center gap-0.5">{children}</div>
       <span className="text-[9px] uppercase tracking-wide text-chrome-500">{title}</span>
     </div>
@@ -574,7 +574,7 @@ export default function Ribbon() {
 
   return (
     <div className="shrink-0 border-b border-chrome-800 bg-chrome-900">
-      <div className="flex items-center gap-0.5 border-b border-chrome-850 px-2">
+      <div className="flex items-center gap-0.5 border-b border-chrome-850 px-2 max-md:overflow-x-auto max-md:[&>*]:shrink-0">
         {TABS.map((tab) => (
           <button
             key={tab.id}

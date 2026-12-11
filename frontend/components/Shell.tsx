@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "@/lib/api";
 import { API_PORT } from "@/lib/config";
+import { isMobile, useIsTouch } from "@/lib/mobile";
 import { officeKindFor, useOffice, type OfficeFile } from "@/lib/office";
 import { useEditor } from "@/lib/store";
 import type { DocumentSummary } from "@/lib/types";
@@ -66,6 +67,11 @@ function Workspace() {
   const [password, setPassword] = useState("");
   const [passwordError, setPasswordError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
+
+  // On a phone the side panels open over the page, so they start closed.
+  useEffect(() => {
+    if (isMobile()) useEditor.setState({ sidebarOpen: false, propertiesOpen: false });
+  }, []);
 
   /* -------------------------------------------------------------- opening */
   const handleFiles = useCallback(
@@ -195,7 +201,7 @@ function Workspace() {
   /* ------------------------------------------------------------------ render */
   return (
     <div
-      className="flex h-screen flex-col overflow-hidden"
+      className="flex h-screen flex-col overflow-hidden max-md:h-[100dvh]"
       onDragOver={(event) => {
         event.preventDefault();
         setDragging(true);
@@ -280,9 +286,9 @@ function Workspace() {
       )}
 
       {pending && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-black/55 p-6">
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/55 p-6 max-md:p-3">
           <form
-            className="w-[380px] rounded-lg border border-chrome-700 bg-chrome-850 p-4 shadow-panel"
+            className="w-[380px] rounded-lg border border-chrome-700 bg-chrome-850 p-4 shadow-panel max-md:w-full"
             onSubmit={(event) => {
               event.preventDefault();
               void submitPassword();
@@ -382,10 +388,10 @@ function TitleBar({
         <span className="grid h-5 w-5 place-items-center rounded-sm bg-danger text-[9px] font-bold text-white">
           D
         </span>
-        <span className="text-sm font-medium text-chrome-200">Docsmith</span>
+        <span className="text-sm font-medium text-chrome-200 max-md:hidden">Docsmith</span>
       </div>
 
-      <span className="divider" />
+      <span className="divider max-md:hidden" />
 
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
         {tabs.map((entry) => (
@@ -413,7 +419,7 @@ function TitleBar({
             </button>
             <button
               type="button"
-              className="shrink-0 opacity-0 transition-opacity hover:text-danger group-hover:opacity-100"
+              className="shrink-0 opacity-0 transition-opacity hover:text-danger group-hover:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100"
               onClick={() => onClose(entry.id)}
               aria-label={`Close ${entry.filename}`}
             >
@@ -431,7 +437,7 @@ function TitleBar({
         </button>
       </div>
 
-      <span className="chip">
+      <span className="chip max-md:hidden">
         <span className="h-1.5 w-1.5 rounded-full bg-ok" />
         Offline · local only
       </span>
@@ -444,7 +450,7 @@ function StartScreen({ onOpen }: { onOpen: () => void }) {
   const capabilities = useEditor((s) => s.capabilities);
 
   return (
-    <div className="grid flex-1 place-items-center bg-canvas/40 p-8">
+    <div className="grid flex-1 place-items-center bg-canvas/40 p-8 max-md:overflow-y-auto max-md:p-4">
       <div className="max-w-lg text-center">
         <div className="mx-auto mb-5 grid h-16 w-16 place-items-center rounded-2xl bg-chrome-850 text-chrome-300">
           <Icon.Open size={30} />
@@ -474,7 +480,7 @@ function StartScreen({ onOpen }: { onOpen: () => void }) {
           </button>
         </div>
 
-        <div className="mt-8 grid grid-cols-3 gap-3 text-left">
+        <div className="mt-8 grid grid-cols-3 gap-3 text-left max-md:mt-6 max-md:grid-cols-1">
           {[
             ["Lossless editing", "Text and images are rewritten in place — no rasterizing."],
             ["Full page control", "Reorder, split, merge, rotate, number, extract."],
@@ -506,6 +512,21 @@ function StatusBar() {
   const selectedSpanIds = useEditor((s) => s.selectedSpanIds);
   const selectedImage = useEditor((s) => s.selectedImage);
   const selectedPages = useEditor((s) => s.selectedPages);
+  const touch = useIsTouch();
+
+  // Touch screens have no hover, double-click or text selection on the page image.
+  const touchHints: Record<string, string> = {
+    select: "Tap an object to select it",
+    editText: "Tap a paragraph to select it, tap again to pick one part · double-tap to edit it",
+    addText: "Drag a box on the page with a finger, then type the text",
+    editImage: "Drag an image to move it · pull a handle to resize · two fingers to scroll",
+    addImage: "Drag a box to place an image",
+    highlight: "Drag a box over the words to highlight them",
+    underline: "Drag a box over the words to underline them",
+    strikeout: "Drag a box over the words to strike them through",
+    comment: "Tap where the note should go",
+    redact: "Drag over anything that must be removed · two fingers to scroll",
+  };
 
   const hints: Record<string, string> = {
     select: "Click an object to select it",
@@ -522,7 +543,7 @@ function StatusBar() {
 
   return (
     <div className="flex h-6 shrink-0 items-center gap-3 border-t border-chrome-800 bg-chrome-900 px-3 text-[10px] text-chrome-500">
-      <span className="text-chrome-300">{hints[tool] ?? ""}</span>
+      <span className="text-chrome-300 max-md:min-w-0 max-md:truncate">{(touch ? touchHints[tool] : undefined) ?? hints[tool] ?? ""}</span>
       <span className="ml-auto" />
       {selectedPages.length > 0 && <span>{selectedPages.length} page(s) selected</span>}
       {selectedSpanIds.length > 0 && <span>{selectedSpanIds.length} text run(s)</span>}
@@ -556,7 +577,7 @@ function Toasts() {
   };
 
   return (
-    <div className="pointer-events-none fixed bottom-9 right-4 z-50 flex w-80 flex-col gap-1.5">
+    <div className="pointer-events-none fixed bottom-9 right-4 z-50 flex w-80 flex-col gap-1.5 max-md:left-2 max-md:right-2 max-md:w-auto">
       {toasts.map((toast) => (
         <div
           key={toast.id}

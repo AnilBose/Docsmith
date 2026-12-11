@@ -292,3 +292,63 @@
 [contenteditable] {
   outline: none;
 }
+
+/* Phones and touch screens ----------------------------------------------- */
+/* Nothing here applies to a computer with a mouse: only touch input
+   (pointer: coarse) or a phone-sized screen. */
+
+/* On-screen controls for the paragraph editor (a computer uses the keyboard:
+   Ctrl+B/I/U, Esc, Ctrl+Enter). */
+.para-editor-touch {
+  display: none;
+}
+
+@media (pointer: coarse), (max-width: 767px) {
+  /* The keyboard-shortcut hint is for computers; touch gets the buttons below. */
+  .para-editor-hint {
+    display: none;
+  }
+
+  .para-editor-touch {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    display: flex;
+    white-space: nowrap;
+    border-radius: 4px;
+    background: #1f2937;
+    font-family: system-ui, sans-serif;
+  }
+
+  .para-editor-touch button {
+    color: #e5e7eb;
+    line-height: 1;
+  }
+
+  .para-editor-touch button.is-primary {
+    color: #fff;
+    background: #1473e6;
+    border-radius: 3px;
+  }
+}
+
+@media (max-width: 767px) {
+  /* Phones scroll by swiping: no desktop scrollbars taking up the narrow screen. */
+  * {
+    scrollbar-width: none;
+  }
+
+  *::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+  }
+}
+
+@media (pointer: coarse) {
+  /* Image handles stay small to look at but are easy to grab with a finger. */
+  .handle::before {
+    content: "";
+    position: absolute;
+    inset: -12px;
+  }
+}

@@ -257,14 +257,14 @@ export default function SpreadsheetView({ file, active, onOpenPdf, notify }: Off
 
   return (
     <div className="flex h-full w-full min-h-0 flex-col bg-chrome-950" style={active ? undefined : { display: "none" }}>
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-chrome-800 bg-chrome-900 px-3">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-chrome-800 bg-chrome-900 px-3 max-md:h-auto max-md:flex-wrap max-md:py-1.5">
         <span className="text-ok">
           <SheetIcon />
         </span>
         <span className="min-w-0 truncate text-sm font-medium text-chrome-100" title={file.filename}>
           {file.filename}
         </span>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5 max-md:ml-0 max-md:w-full max-md:overflow-x-auto max-md:[&>*]:shrink-0">
           <button type="button" className="btn-primary" onClick={save} disabled={!ready} title={`Save as ${saveLabel}`}>
             <Icon.Download size={15} />
             Save

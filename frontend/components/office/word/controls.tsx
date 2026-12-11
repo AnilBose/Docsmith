@@ -84,7 +84,7 @@ export function Dropdown({
         <ChevronDown />
       </button>
       {open && (
-        <div className="absolute left-0 top-full z-40 mt-1 animate-fade-in rounded border border-chrome-700 bg-chrome-850 p-2 shadow-panel">
+        <div className="absolute left-0 top-full z-40 mt-1 animate-fade-in rounded border border-chrome-700 bg-chrome-850 p-2 shadow-panel max-md:fixed max-md:left-2 max-md:right-2 max-md:top-auto max-md:max-h-[60dvh] max-md:overflow-auto">
           {children(() => setOpen(false))}
         </div>
       )}
@@ -327,7 +327,7 @@ export function LinkPanel({
 
   return (
     <form
-      className="flex w-72 flex-col gap-2"
+      className="flex w-72 flex-col gap-2 max-md:w-full"
       onSubmit={(e) => {
         e.preventDefault();
         apply();

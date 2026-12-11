@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createDoubleTap } from "@/lib/mobile";
 import { useEditor } from "@/lib/store";
 import type { PageLayout, Paragraph, TextSpan } from "@/lib/types";
 import ParagraphEditor from "./ParagraphEditor";
@@ -22,6 +23,8 @@ interface Props {
  * glyphs, vertical text) keep the single-run editor.
  */
 export default function TextLayer({ page, layout, scale }: Props) {
+  // Touch screens: a double-tap edits, as a double-click does with a mouse.
+  const doubleTap = useRef(createDoubleTap());
   const doc = useEditor((s) => s.doc);
   const tool = useEditor((s) => s.tool);
   const selectedSpanIds = useEditor((s) => s.selectedSpanIds);
@@ -196,6 +199,12 @@ export default function TextLayer({ page, layout, scale }: Props) {
                 setEditingId(null);
                 setEditingParagraph(paragraph.id);
               }}
+              onPointerUp={(event) =>
+                doubleTap.current(paragraph.id, event, () => {
+                  setEditingId(null);
+                  setEditingParagraph(paragraph.id);
+                })
+              }
             />
             {partial &&
               spans
@@ -266,6 +275,7 @@ export default function TextLayer({ page, layout, scale }: Props) {
               event.stopPropagation();
               beginEdit(span);
             }}
+            onPointerUp={(event) => doubleTap.current(span.id, event, () => beginEdit(span))}
           >
             {span.text}
           </div>

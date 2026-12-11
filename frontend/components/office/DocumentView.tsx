@@ -464,7 +464,7 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
       onKeyDown={onKeyDown}
     >
       {/* File bar */}
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-chrome-800 bg-chrome-900 px-3">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-chrome-800 bg-chrome-900 px-3 max-md:h-auto max-md:flex-wrap max-md:py-1.5">
         <span className="text-accent">
           <WordIcon.Doc size={18} />
         </span>
@@ -472,7 +472,7 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
           {file.filename || "Document.docx"}
         </span>
         {dirty && <span className="chip shrink-0">Edited</span>}
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5 max-md:ml-0 max-md:w-full max-md:overflow-x-auto max-md:[&>*]:shrink-0">
           <button type="button" className="btn-primary" onClick={() => void save()} disabled={!ready || !!busy} title="Save as Word document (Ctrl+S)">
             <Icon.Download size={15} />
             Save
@@ -712,7 +712,7 @@ export default function DocumentView({ file, active, onOpenPdf, onOpenPdfFile, n
 
       {/* Page canvas */}
       <div ref={canvasRef} className="word-canvas relative min-h-0 flex-1 overflow-auto" onScroll={measure}>
-        <div className="flex min-w-max justify-center px-6 py-8">
+        <div className="flex min-w-max justify-center px-6 py-8 max-md:px-2 max-md:py-3">
           <div
             ref={sheetRef}
             className="word-page"
